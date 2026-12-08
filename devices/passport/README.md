@@ -64,8 +64,8 @@ repository: it describes one handset. Publish only the layout facts that hold fo
    folder afterwards (the phone has no `rmdir`; `rm -r` does it). The table of contents is the
    region's first page, as on the Classic, and after the stock objects 992 KiB at its end are
    free (`DEV_PMEM_TAIL_*`, `PMEM_TAIL`).
-4. **AP watchdog and clock**: done, with `physmem-read peek` (the Passport build has only `alloc`
-   and `peek`). The watchdog is a block of its own at `0xF9017000`, laid out as in the kernel's
+4. **AP watchdog and clock**: done, with `physmem-read peek` (the Passport build had then only
+   `alloc` and `peek`). The watchdog is a block of its own at `0xF9017000`, laid out as in the kernel's
    `msm_watchdog_v2.c` (pet +0x04, enable +0x08, status +0x0C, bark +0x10, bite +0x14, at 32768
    Hz). BB10 runs it with a bark of 25 s and a bite of 26 s, about half the Classic's, and the
    status count stays under 2 s since the last pet. The 32768 Hz MPM sleep counter at
@@ -94,7 +94,8 @@ repository: it describes one handset. Publish only the layout facts that hold fo
      on an ASIC family of 1, which the MSM8974's QTimer at `0xF9021000` suggests this phone is.
      Not yet confirmed, and nothing has been paused or written.
    - Still to read on the phone: `0x854`–`0x857` (the timers the stock software sets, and
-     whether the watchdog is on), through a read-only `spmi` command of `physmem-read`.
+     whether the watchdog is on), with `physmem-read pmicwd`, which the Passport build has for
+     this: it sends only the stock SPMI read to `/dev/spmi`.
 6. **The loader's clock and masked section**: done, with the Passport build of the loader
    (`DEVICE=passport bb10/loader/build.sh`), run as root from a folder under `/var/rootdata` after
    `pathtrust`. `handoff-loader info` sees four cores, measures the MPM counter from CPU0 and CPU1
@@ -142,7 +143,7 @@ the phone. Build with `DEVICE=passport`, which allows only what the profile supp
 | File | State |
 |---|---|
 | `hardware/memory-map.csv` | The BB10 RAM map, in the form of the Classic's; the `linux` column marks the high bank (bank 1) |
-| `bb10/device-profile.h` | Memory values, the watchdog and clock pages and the core count filled in; the SCM windows missing; marked incomplete, so of the tools only `pmem-object`, `physmem-read` (alloc and peek) and the loader build |
+| `bb10/device-profile.h` | Memory values, the watchdog and clock pages and the core count filled in; the SCM windows missing; marked incomplete, so of the tools only `pmem-object`, `physmem-read` (alloc, peek, spmi and pmicwd) and the loader build |
 | `bb10/payload-policy.py` | The same memory values and the Linux bank; no SCM windows yet, so `make-payload.py` refuses TrustZone pets |
 | `bb10/tzwdt-firmware-profile.h` | Skeleton; stops the build |
 

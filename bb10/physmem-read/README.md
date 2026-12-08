@@ -47,6 +47,18 @@ file, opened `O_APPEND|O_SYNC`.
 | `ssbi <reg hex> [count]` | PM8922 registers 0x000 to 0x3FF through `/dev/pmic`, up to 64 |
 | `pmicwd` | The PMIC watchdog and related registers (0x2B1, 0x002, 0x0E8, 0x019, 0x01A, 0x01C, 0x218), decoded |
 
+The commands above from `wdt` on hold MSM8960 and PM8922 addresses and are built only for an
+MSM8960 profile. An MSM8974 profile (`DEVICE=passport`) gets two of its own, for the PM8941 on
+SPMI; they send the stock SPMI client's read (`0xC01C0502`) to `/dev/spmi`, and the build checks
+that it is the only devctl code in the image:
+
+| Command | What it reads |
+|---|---|
+| `spmi <slave> <reg hex> [count]` | PMIC registers of slave 0 to 15, address 0x0000 to 0xFFFF, up to 64 |
+| `pmicwd` | The power-on block's type and subtype (0x804, 0x805) and its PMIC watchdog (0x854 to 0x857: bark, bite, reset type, enable), decoded. The pet register 0x858 is never read |
+
+`DEVICE=passport bb10/physmem-read/hosttest/build-and-run.sh` runs the MSM8974 build's host test.
+
 | Exit code | Meaning |
 |---|---|
 | 0 | success |

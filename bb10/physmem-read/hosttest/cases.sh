@@ -53,6 +53,43 @@ run 3 'NOT-CONTIGUOUS' -- env BB2DROID_FAKE_DISCONTIG=1 $T alloc 1
 run 2 'ALLOC-FAILED' -- env BB2DROID_FAKE_MAPFAIL=1 $T alloc 1
 count 'alloc mmap failed errno=1' 3
 
+if [ "${DEVICE:-classic}" = passport ]; then
+    echo "===== MSM8974: no MSM8960 sets; the PM8941 through /dev/spmi ====="
+    for c in wdt smem imem rpm gic tlmm "ssbi 2b1"; do run 1 'usage' -- $T $c; done
+    run 0 'spmi s0 0x0857 reg = 0x80 status=0' -- $T spmi 0 857
+    also 'SPMI-OK'
+    run 0 'read s0 0x0857' -- cat /tmp/spmi-reads.txt
+    run 0 'spmi read=4 of 4' -- $T spmi 0 854 4
+    also 'spmi s0 0x0856 reg = 0x08'
+    run 0 'spmi s1 0x0100 reg = 0xff' -- $T spmi 1 100
+    run 0 'spmi read=64 of 64' -- $T spmi 0 ffc0 64
+    run 1 'usage' -- $T spmi 0 ffc1 64
+    run 1 'usage' -- $T spmi 16 857
+    run 1 'usage' -- $T spmi 0 10000
+    run 1 'usage' -- $T spmi 0 857 65
+    run 1 'usage' -- $T spmi 0 857 0
+    run 1 'usage' -- $T spmi 0
+    rm -f /tmp/spmi-reads.txt
+    run 0 'PMICWD-OK' -- $T pmicwd
+    also 'pmicwd PON type=0x01 subtype=0x01'
+    also 'pmicwd 0x857=0x80 enable\(b7\)=1; 0x854=0x1f 0x855=0x0a 0x856=0x08 reset-type\(b3:0\)=8'
+    also 'spmi read=6 of 6'
+    run 0 'read s0 0x0857' -- cat /tmp/spmi-reads.txt
+    count 'read s0 0x0858' 0
+    count 'read s0' 6
+    run 0 'enable\(b7\)=0' -- env BB2DROID_FAKE_WDOFF=1 $T pmicwd
+    run 2 'SPMI-FAILED' -- env BB2DROID_FAKE_DEVCTLFAIL=1 $T pmicwd
+    also 'DEVCTL-FAILED ret=1'
+    run 2 'SPMI-FAILED' -- env BB2DROID_FAKE_SPMISTATUS=1 $T spmi 0 857
+    also 'status=5 \(server error\)'
+    run 2 'spmi open failed errno=2' -- env BB2DROID_FAKE_NOSPMI=1 $T pmicwd
+    run 0 'PEEK-OK' -- $T peek 90000000 2
+    run 1 'usage' -- $T bogus
+    echo "HOSTTEST pass=$pass fail=$fail"
+    [ "$fail" = 0 ]
+    exit
+fi
+
 echo "===== AP watchdog registers ====="
 poke 0x0208A040 '\001\000\000\000'
 poke 0x0208A04C '\070\377\030\000'

@@ -93,12 +93,51 @@ static int shim_msync(void *addr, size_t len, int flags)
     return msync(addr, len, MS_SYNC);
 }
 
+/* The PM8941 the SPMI read sees: the power-on block's type and subtype, and the PMIC watchdog
+ * as the stock software leaves it (values made up); every other register reads its low byte. */
+static uint8_t shim_spmi_value(uint32_t slave, uint32_t address)
+{
+    if (slave != 0)
+        return (uint8_t)(address ^ 0xFF);
+    switch (address) {
+    case 0x804: return 0x01;
+    case 0x805: return 0x01;
+    case 0x854: return 0x1F;
+    case 0x855: return 0x0A;
+    case 0x856: return 0x08;
+    case 0x857: return getenv("BB2DROID_FAKE_WDOFF") ? 0x00 : 0x80;
+    default: return (uint8_t)address;
+    }
+}
+
 static int shim_devctlv(int fd, int dcmd, int sparts, int rparts, const struct iovec *sv,
                         const struct iovec *rv, int *info)
 {
     uint16_t address;
 
     (void)fd;
+    if ((unsigned)dcmd == 0xC01C0502u) { /* SPMI read: header sent; header and data back */
+        uint32_t header[7];
+
+        if (sparts != 1 || rparts != 2 || sv[0].iov_len != 28 || rv[0].iov_len != 28 || rv[1].iov_len != 1)
+            abort();
+        memcpy(header, sv[0].iov_base, sizeof(header));
+        if (header[1] != 0 || header[3] != 1 || header[4] || header[5] || header[6])
+            abort();
+        if (getenv("BB2DROID_FAKE_DEVCTLFAIL"))
+            return EPERM;
+        { /* every register asked for, in a file: the tool's output has no room for it mid-line */
+            FILE *trace = fopen("/tmp/spmi-reads.txt", "a");
+
+            if (!trace)
+                abort();
+            fprintf(trace, "read s%u 0x%04x\n", header[0], header[2]);
+            fclose(trace);
+        }
+        *(uint8_t *)rv[1].iov_base = shim_spmi_value(header[0], header[2]);
+        *info = getenv("BB2DROID_FAKE_SPMISTATUS") ? 5 : 0;
+        return 0;
+    }
     if ((unsigned)dcmd != 0xC0040564u || sparts != 1 || rparts != 2 || sv[0].iov_len != 8 ||
         rv[0].iov_len != 0 || rv[1].iov_len != 1)
         abort();
@@ -112,7 +151,12 @@ static int shim_devctlv(int fd, int dcmd, int sparts, int rparts, const struct i
 
 static int shim_open(const char *path, int flags, ...)
 {
-    return open(strcmp(path, "/dev/pmic") == 0 ? "/dev/null" : path, flags, 0644);
+    if (strcmp(path, "/dev/spmi") == 0 && getenv("BB2DROID_FAKE_NOSPMI")) {
+        errno = ENOENT;
+        return -1;
+    }
+    return open(strcmp(path, "/dev/pmic") == 0 || strcmp(path, "/dev/spmi") == 0 ? "/dev/null" : path, flags,
+                0644);
 }
 
 #define mmap64 shim_mmap64

@@ -7,6 +7,8 @@
 # the real PMIC server.
 #
 #   bb10/physmem-read/hosttest/build-and-run.sh        (no arguments)
+#   DEVICE=passport bb10/physmem-read/hosttest/build-and-run.sh    the MSM8974 build: alloc, peek,
+#                                                                  spmi and the PM8941's pmicwd
 #
 # Overrides: BB2DROID_BB10_IMAGE (default bb2droid-bb10-build; any Linux image with gcc works),
 #            BB2DROID_PHYSMEM_HOSTTEST_WORK (default ../out/work/hosttest; receives the binary and
@@ -20,7 +22,7 @@ image=${BB2DROID_BB10_IMAGE:-bb2droid-bb10-build}
 command -v docker >/dev/null 2>&1 || PATH=$PATH:/Applications/Docker.app/Contents/Resources/bin
 mkdir -p "$work"
 work=$(cd "$work" && pwd)
-docker run --rm --network none --entrypoint /bin/sh -v "$src:/src:ro" -v "$src/../common:/common:ro" -v "$profile:/profile:ro" -v "$work:/t" "$image" -euc '
+docker run --rm --network none --entrypoint /bin/sh -e DEVICE="${DEVICE:-classic}" -v "$src:/src:ro" -v "$src/../common:/common:ro" -v "$profile:/profile:ro" -v "$work:/t" "$image" -euc '
     gcc -std=gnu11 -O2 -Wall -Wextra -Wno-unused-function -I /src/hosttest/shim -I /profile \
         -include /src/hosttest/shim/shim.h /src/physmem-read.c -o /t/physmem-read-linuxtest
     sh /src/hosttest/cases.sh' 2>&1 | tee "$work/hosttest-output.txt"

@@ -79,12 +79,24 @@ fi
 
 # Check 3: call sites. mmap64 twice (the anonymous buffer in alloc_anonymous, the read-only mapping
 # in tio_map_ro), devctlv once (PMIC read byte) for an MSM8960 profile, which builds the PM8922
-# commands, and never for another SoC, which has only alloc and peek.
+# commands, and for an MSM8974 profile, which builds the PM8941 ones (SPMI read), and never for
+# another SoC, which has only alloc and peek.
 calls() { grep -c "bl.*<$1@plt>" "$dis" || true; }
 devctl_sites=0
 grep -Eq '^#define DEV_SOC_MSM8960 1$' "$profile/device-profile.h" && devctl_sites=1
+grep -Eq '^#define DEV_SOC_MSM8974 1$' "$profile/device-profile.h" && devctl_sites=1
 [[ $(calls mmap64) == 2 ]] || { echo "expected 2 mmap64 call sites, found $(calls mmap64)" >&2; exit 1; }
 [[ $(calls devctlv) == "$devctl_sites" ]] || { echo "expected $devctl_sites devctlv call site(s), found $(calls devctlv)" >&2; exit 1; }
+# The devctl code each devctlv call passes: the movw/movt pair that loads r1 before the call.
+# It is the PMIC read of the profile's SoC at every call site, and nothing else (for an MSM8974
+# profile that is the SPMI read 0xC01C0502, never the stock write 0x801C0501 or read-modify-write
+# 0xC01C050A).
+want_code=
+grep -Eq '^#define DEV_SOC_MSM8960 1$' "$profile/device-profile.h" && want_code=0xc0040564
+grep -Eq '^#define DEV_SOC_MSM8974 1$' "$profile/device-profile.h" && want_code=0xc01c0502
+codes=$(awk '/movw\tr1, #/ { lo = $NF } /movt\tr1, #/ { hi = $NF } /bl.*<devctlv@plt>/ { print hi, lo; lo = hi = "#0" }' "$dis" |
+    while read -r hi lo; do printf '0x%04x%04x\n' "$((${hi#\#}))" "$((${lo#\#}))"; done | sort -u)
+[[ $codes == "$want_code" ]] || { echo "devctlv codes in the image: ${codes:-none}, expected ${want_code:-none}" >&2; exit 1; }
 # The call inside tio_map_ro passes prot 0x900 (PROT_READ|PROT_NOCACHE) and nothing writable.
 awk '/<tio_map_ro>:/{f=1} f&&/^$/{f=0} f' "$dis" > "$work/$name.tio_map_ro.txt"
 grep -q 'bl.*<mmap64@plt>' "$work/$name.tio_map_ro.txt" || { echo "tio_map_ro does not call mmap64" >&2; exit 1; }

@@ -10,16 +10,20 @@
  *     tlmm [first last]             TLMM GPIO_CFGn / GPIO_IN_OUTn, n = 0..151
  *     ssbi <reg hex> [count]        PM8922 SSBI read through /dev/pmic
  *     pmicwd                        SSBI 0x2B1 0x002 0x0E8 0x019 0x01A 0x01C 0x218
+ *   and for an MSM8974 profile (the PM8941 on SPMI):
+ *     spmi <slave> <reg hex> [count] PMIC register read through /dev/spmi
+ *     pmicwd                        the power-on block's PMIC watchdog, slave 0, 0x804 0x805 0x854..0x857
  *
  * The predefined sets, tlmm, ssbi and pmicwd hold MSM8960 and PM8922 addresses, so they are
- * built only for a profile that says DEV_SOC_MSM8960; for another SoC the tool has alloc and
- * peek, which read only what the caller names. It needs only TrustZone RAM from the profile,
+ * built only for a profile that says DEV_SOC_MSM8960; an MSM8974 profile gets spmi and its own
+ * pmicwd; for another SoC the tool has alloc and peek, which read only what the caller names. It needs only TrustZone RAM from the profile,
  * so it may be built with a profile that is not complete yet (TIO_PARTIAL_PROFILE).
  *
  * There is no way to write a physical address or a register in this program. Every mapping of
  * a caller-chosen physical address goes through tio_map_ro() (PROT_READ|PROT_NOCACHE). The one
  * writable mapping is the anonymous buffer `alloc` asks the kernel for and fills with a pattern.
- * The one devctl is the PMIC "read byte" command. No ThreadCtl, no I/O privilege.
+ * The one devctl is the PMIC "read byte" command (SSBI on the MSM8960, SPMI on the MSM8974).
+ * No ThreadCtl, no I/O privilege.
  *
  * Exit: 0 ok, 1 usage, 2 a call failed (errno in the output), 3 negative result (alloc:
  *       not contiguous or mismatch after flush), 4 a read faulted, 5 unexpected signal,
@@ -41,6 +45,13 @@
 #define DCMD_PMIC_SSBI_READ_BYTE __DIOTF(_DCMD_MISC, 0x64, uint32_t)
 _Static_assert(DCMD_PMIC_SSBI_READ_BYTE == 0xC0040564u, "PMIC SSBI read-byte devctl");
 
+/* The read the stock SPMI client (libspmi_client.so, and the copy inside /proc/boot/watchdog)
+ * sends to /dev/spmi: a 28-byte header sent, the header and the data back. Its write is
+ * 0x801C0501 and its read-modify-write 0xC01C050A; neither is in this program. */
+#define SPMI_MAX_COUNT 64u
+#define SPMI_MAX_SLAVE 15u
+#define DCMD_SPMI_READ 0xC01C0502u
+
 struct reg {
     uint32_t offset;
     const char *name;
@@ -55,6 +66,10 @@ static int usage(void)
     out("  wdt | smem | imem | rpm | gic\n"
         "  tlmm [first last]\n"
         "  ssbi <reg hex> [count]\n"
+        "  pmicwd\n");
+#endif
+#if defined(DEV_SOC_MSM8974)
+    out("  spmi <slave 0..15> <reg hex 0..ffff> [count 1..64]\n"
         "  pmicwd\n");
 #endif
     return tio_end(1, "usage");
@@ -525,6 +540,108 @@ static int cmd_pmicwd(void)
 }
 #endif /* DEV_SOC_MSM8960 */
 
+#if defined(DEV_SOC_MSM8974)
+/* ---------- PM8941 through /dev/spmi ---------- */
+
+/* The header of the stock spmi_read(): slave id, a word every stock call sets to 0, register
+ * address, byte count. The stock code leaves the last 12 bytes as they are; here they are 0. */
+struct spmi_request {
+    uint32_t slave;
+    uint32_t zero;
+    uint32_t address;
+    uint32_t length;
+    uint8_t unused[12];
+};
+_Static_assert(sizeof(struct spmi_request) == 0x1C, "SPMI request header");
+_Static_assert(DCMD_SPMI_READ == (0xC0000000u | (sizeof(struct spmi_request) << 16) | (5u << 8) | 2u),
+               "SPMI read devctl");
+
+static int cmd_spmi(uint32_t slave, const uint32_t *addresses, const char *const *names, uint32_t count,
+                    uint8_t *values)
+{
+    uint32_t i, done = 0;
+    int fd, rc = 0;
+
+    /* O_RDWR like the stock client (spmi_open: "Can't open device %s for RDWR"). */
+    out("PHYSMEM spmi open /dev/spmi O_RDWR calling\n");
+    fd = open("/dev/spmi", O_RDWR);
+    if (fd < 0) {
+        out("PHYSMEM spmi open failed errno=%d(%s)\n", errno, strerror(errno));
+        return 2;
+    }
+    for (i = 0; i < count; i++) {
+        struct spmi_request request;
+        struct iovec send[1], reply[2];
+        uint8_t value = 0;
+        int status = -1, result;
+
+        memset(&request, 0, sizeof(request));
+        request.slave = slave;
+        request.address = addresses[i];
+        request.length = 1;
+        /* The stock call's shape: the header sent; the header and one data part back. */
+        send[0].iov_base = &request;
+        send[0].iov_len = sizeof(request);
+        reply[0].iov_base = &request;
+        reply[0].iov_len = sizeof(request);
+        reply[1].iov_base = &value;
+        reply[1].iov_len = 1;
+        out("PHYSMEM spmi s%lu 0x%04lx %s =", (unsigned long)slave, (unsigned long)addresses[i],
+            names ? names[i] : "reg");
+        result = devctlv(fd, (int)DCMD_SPMI_READ, 1, 2, send, reply, &status);
+        if (result != 0) {
+            out(" DEVCTL-FAILED ret=%d(%s)\n", result, strerror(result));
+            rc = 2;
+            break;
+        }
+        out(" 0x%02lx status=%d%s\n", (unsigned long)value, status, status ? " (server error)" : "");
+        if (status) {
+            rc = 2;
+            break;
+        }
+        values[i] = value;
+        done++;
+    }
+    close(fd);
+    out("PHYSMEM spmi read=%lu of %lu\n", (unsigned long)done, (unsigned long)count);
+    return rc;
+}
+
+static int cmd_spmi_range(uint32_t slave, uint32_t first, uint32_t count)
+{
+    uint32_t addresses[SPMI_MAX_COUNT];
+    uint8_t values[SPMI_MAX_COUNT];
+    uint32_t i;
+    int rc;
+
+    for (i = 0; i < count; i++)
+        addresses[i] = first + i;
+    rc = cmd_spmi(slave, addresses, NULL, count, values);
+    return tio_end(rc, rc == 0 ? "SPMI-OK" : "SPMI-FAILED");
+}
+
+/* The PMIC watchdog of the PM8941's power-on block (slave 0, peripheral 0x08), as the stock
+ * watchdog program sets it: bark timer 0x854, bite timer 0x855, reset type 0x856, enable 0x857
+ * bit 7. The pet register 0x858 is never read. 0x804 and 0x805 are the block's type and subtype. */
+static int cmd_pmicwd_spmi(void)
+{
+    static const uint32_t addresses[] = { 0x804, 0x805, 0x854, 0x855, 0x856, 0x857 };
+    static const char *const names[] = {
+        "PON-type", "PON-subtype", "PMIC-wdog-S1(bark)", "PMIC-wdog-S2(bite)", "PMIC-wdog-S2-ctl(reset-type)",
+        "PMIC-wdog-S2-ctl2(enable)",
+    };
+    uint8_t values[sizeof(addresses) / sizeof(addresses[0])];
+    int rc = cmd_spmi(0, addresses, names, sizeof(addresses) / sizeof(addresses[0]), values);
+
+    if (rc)
+        return tio_end(rc, "SPMI-FAILED");
+    out("PHYSMEM pmicwd PON type=0x%02x subtype=0x%02x (0x01 = the power-on block)\n", values[0], values[1]);
+    out("PHYSMEM pmicwd 0x857=0x%02x enable(b7)=%u; 0x854=0x%02x 0x855=0x%02x 0x856=0x%02x reset-type(b3:0)=%u\n",
+        values[5], values[5] >> 7 & 1, values[2], values[3], values[4], values[4] & 0x0F);
+    return tio_end(0, "PMICWD-OK");
+}
+#endif /* DEV_SOC_MSM8974 */
+
 int main(int argc, char **argv)
 {
     int first = tio_begin("PHYSMEM", argc, argv);
@@ -574,6 +691,20 @@ int main(int argc, char **argv)
     }
     if (strcmp(command, "pmicwd") == 0 && count == 0)
         return cmd_pmicwd();
+#endif
+#if defined(DEV_SOC_MSM8974)
+    if (strcmp(command, "spmi") == 0 && (count == 2 || count == 3)) {
+        uint32_t slave = 0;
+
+        b = 1;
+        if (tio_parse_u32(args[0], 0, &slave) != 0 || tio_parse_u32(args[1], 16, &a) != 0 ||
+            (count == 3 && tio_parse_u32(args[2], 0, &b) != 0) || slave > SPMI_MAX_SLAVE || b == 0 ||
+            b > SPMI_MAX_COUNT || a > 0xFFFF || a + b > 0x10000)
+            return usage();
+        return cmd_spmi_range(slave, a, b);
+    }
+    if (strcmp(command, "pmicwd") == 0 && count == 0)
+        return cmd_pmicwd_spmi();
 #endif
     return usage();
 }

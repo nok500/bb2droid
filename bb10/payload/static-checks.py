@@ -3,7 +3,9 @@
 # Copyright The bb2droid Authors
 """Static checks of a built payload template, run by build.sh.
 
-    static-checks.py <work dir> <payload/payload.h> [v1|tz]
+    static-checks.py <work dir> <payload/payload.h> [v1|tz] [msm8960|msm8974]
+
+The SoC (default msm8960) decides the device pages the code may name and the forbidden pages.
 
 `tz` is the template built with -DPAYLOAD_TZ: version 2, one `smc` and two more BPIALL in start.S,
 the SCM command id and the table magic among the constants, the token table above the file image.
@@ -21,7 +23,8 @@ Checks
   3  privileged instructions are exactly the expected list; no svc/smc/bkpt/udf/wfi/wfe,
      no VFP/NEON, no other coprocessor access, no msr
   4  constants: every constant >= 0x10000 in the code (literal words, movw/movt pairs, rotated
-     immediates) is on the allow list, so the only device address is the KPSS timer block.
+     immediates) is on the allow list, so the only device addresses are the SoC's: the KPSS timer
+     block on the MSM8960, the AP watchdog page and the MPM sleep counter page on the MSM8974.
      The compiler builds three constants in two steps; those steps are accepted only by value
      and position (the two halves of PAYLOAD_CODE next to each other; MAGIC0 plus the difference
      to another magic, applied to the register MAGIC0 was just loaded into).
@@ -32,12 +35,27 @@ import re
 import struct
 import sys
 
-FORBIDDEN_PAGES = [                      # no 32-bit value at any byte offset may fall in these
-    (0x2A03F000, 0x2A03FFFF, "IMEM page (reset cause, download-mode cookie)"),
-    (0xBFFFF000, 0xBFFFFFFF, "ramdump descriptor page"),
-    (0xBF1F6000, 0xBF1F7FFF, "reset_info page and preservedmem TOC"),
-]
-KPSS = (0x0208A000, 0x0208AFFF)
+# Per SoC: the device pages the code may name (each by its base address, offsets added at run
+# time), and the pages no 32-bit value at any byte offset may fall in. On the MSM8974 the
+# reset_info page (0x4000) and the preservedmem TOC (0xD000) lie so close to 0 that ordinary small
+# numbers would match; the header's deny ranges keep the payload off them at run time.
+SOCS = {
+    "msm8960": dict(
+        devices=[(0x0208A000, 0x0208AFFF, "KPSS timer block")],
+        forbidden=[                      # no 32-bit value at any byte offset may fall in these
+            (0x2A03F000, 0x2A03FFFF, "IMEM page (reset cause, download-mode cookie)"),
+            (0xBFFFF000, 0xBFFFFFFF, "ramdump descriptor page"),
+            (0xBF1F6000, 0xBF1F7FFF, "reset_info page and preservedmem TOC"),
+        ]),
+    "msm8974": dict(
+        devices=[(0xF9017000, 0xF9017FFF, "AP watchdog page"), (0xFC4A3000, 0xFC4A3FFF, "MPM sleep counter page")],
+        forbidden=[
+            (0xFE805000, 0xFE805FFF, "shared IMEM page (reset cause, ramdump info)"),
+            (0x013FC000, 0x013FFFFF, "ramdump page"),
+        ]),
+}
+FORBIDDEN_PAGES = SOCS["msm8960"]["forbidden"]
+DEVICES = SOCS["msm8960"]["devices"]
 PCREL = {"R_ARM_CALL", "R_ARM_JUMP24", "R_ARM_REL32", "R_ARM_PREL31", "R_ARM_NONE"}
 ABS_OK = {"R_ARM_ABS32", "R_ARM_MOVW_ABS_NC", "R_ARM_MOVT_ABS"}
 SIZE_SYMBOLS = {"__payload_file_size", "__payload_mem_size"}
@@ -140,7 +158,10 @@ def rotated_immediate(word):
 
 def main():
     work, header = sys.argv[1:3]
+    global FORBIDDEN_PAGES, DEVICES
     tz = sys.argv[3:4] == ["tz"]
+    soc = sys.argv[4] if len(sys.argv) > 4 else "msm8960"
+    FORBIDDEN_PAGES, DEVICES = SOCS[soc]["forbidden"], SOCS[soc]["devices"]
     defs = load_defs(header)
     elf = Elf(work + "/payload.elf")
     image = open(work + "/payload.bin", "rb").read()
@@ -223,8 +244,9 @@ def main():
     def allowed(value):
         if value < 0x10000 or value >= 0xFFFF0000:           # small numbers and pc-relative offsets
             return "small"
-        if KPSS[0] <= value <= KPSS[1]:
-            return "KPSS timer block"
+        for first, last, name in DEVICES:
+            if first <= value <= last:
+                return name
         if value & 0xFFFFFF00 == defs["PAYLOAD_CODE"]:
             return "trace code"
         if value in (defs["PAYLOAD_MAGIC0"], defs["PAYLOAD_MAGIC1"], defs["PAYLOAD_RT_MAGIC"], defs["PAYLOAD_WORDS_MAGIC"]):
@@ -285,12 +307,14 @@ def main():
     open(work + "/payload.consts.txt", "w").write(
         "\n".join("0x%05x  0x%08x  %-10s %s" % (a, v, how, why or "NOT ALLOWED") for a, v, how, why in big) + "\n")
     refused = [(a, v) for a, v, how, why in big if why is None]
-    kpss = sorted(set(v for a, v, how, why in big if why == "KPSS timer block"))
+    names = [name for *_, name in DEVICES]
+    kpss = sorted(set(v for a, v, how, why in big if why in names))
     check(not refused, "check: constants: constants >= 0x10000 in the code: %d, all on the allow list (%s)%s"
          % (len(big), ", ".join(sorted(set(why for *_, why in big if why))),
             "" if not refused else "; NOT ALLOWED: " + ", ".join("0x%08x@0x%x" % (v, a) for a, v in refused[:6])))
-    check(kpss == [0x0208A000], "check: device-address: the only device address constant is 0x0208A000 (found %s); offsets are added at run time"
-         % [hex(v) for v in kpss])
+    bases = sorted(first for first, *_ in DEVICES)
+    check(kpss == bases, "check: device-address: the device address constants are exactly %s (found %s); offsets are added at run time"
+         % ([hex(v) for v in bases], [hex(v) for v in kpss]))
     hits = []
     for offset in range(0, len(image) - 3):
         value = struct.unpack_from("<I", image, offset)[0]
@@ -300,7 +324,7 @@ def main():
     for address, word, is_code in words:  # halves of a movw/movt pair that would start such an address
         if is_code and (word >> 28) != 0xF and (word & 0x0FF00000) == 0x03400000:
             high = ((word >> 4) & 0xF000) | (word & 0xFFF)
-            if high in (0x2A03, 0xBFFF, 0xBF1F):
+            if high in {first >> 16 for first, *_ in FORBIDDEN_PAGES}:
                 hits.append("movt #0x%04x at 0x%x" % (high, address))
     check(not hits, "check: forbidden-pages: no forbidden-page value at any byte offset of the %d-byte file, no movt half of one: %s"
          % (len(image), hits[:4] if hits else "0 hits"))

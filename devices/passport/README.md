@@ -74,21 +74,29 @@ repository: it describes one handset. Publish only the layout facts that hold fo
    before it is a profile value.
 5. **Stock processes**: which ones service the watchdogs, and under which names; the SCM buffer
    windows (`DEV_SCM_WINDOWS`) belong to that study.
-6. **The memory banks given to Linux** (`LINUX_BANKS`) are a decision of the kernel series, not
-   a measurement: the free RAM is `0x11850200`–`0x5FFFFFFF` and the whole high bank.
+6. **The memory banks given to Linux** (`LINUX_BANKS`): decided, not measured. The first
+   kernels get the high bank, `0x80000000`–`0xDFFFFFFF` (see "Decisions").
 
 Do not run a tool built for the Classic on a Passport. `physmem-read` and `register-dump` read
 fixed Classic physical addresses, which on this SoC are other registers or no device at all,
 and a Classic build of `pmem-object` expects the Classic's region; such a read can hang or reset
 the phone. Build with `DEVICE=passport`, which allows only what the profile supports.
 
+## Decisions
+
+| Date | Decision | Why |
+|---|---|---|
+| 2026-12-08 | The payload counts time on the MPM sleep counter (`0xFC4A3000`, 32768 Hz), not the ARM generic timer | A plain memory read, so the payload's static checks allow no new instruction; 33 ticks per millisecond makes waits 0.7 % long, harmless against a 26 s bite |
+| 2026-12-08 | The first kernels get the high bank only (`0x80000000`–`0xDFFFFFFF`), loaded at `0x80008000` | A 3.4 kernel cannot use RAM below where it is loaded, and the low bank starts with BB10's preserved memory, firmware and boot image; 1.5 GiB is enough for a first Android boot, and the free low RAM can be added later |
+| 2026-12-08 | No AP watchdog reprogramming on the MSM8974 | The Classic's sequence is the stock BB10 one for its block; the Passport's stock sequence is not known, so the payload only pets |
+
 ## Files
 
 | File | State |
 |---|---|
-| `hardware/memory-map.csv` | The BB10 RAM map, in the form of the Classic's; the `linux` column is not decided |
+| `hardware/memory-map.csv` | The BB10 RAM map, in the form of the Classic's; the `linux` column marks the high bank (bank 1) |
 | `bb10/device-profile.h` | Memory values filled in; the timer block and the SCM windows missing; marked incomplete, so only `pmem-object` builds |
-| `bb10/payload-policy.py` | The same memory values; the SCM windows and the Linux banks missing; raises when loaded |
+| `bb10/payload-policy.py` | The same memory values and the Linux bank; the SCM windows missing; raises when loaded |
 | `bb10/tzwdt-firmware-profile.h` | Skeleton; stops the build |
 
 `boot/` and `android/` come later, in the order of the porting checklist.

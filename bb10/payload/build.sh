@@ -24,11 +24,26 @@ src=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$src/../.." && pwd)
 host=$(uname -s | tr '[:upper:]' '[:lower:]')-x86_64
 ndk=${BB2DROID_NDK_BIN:-$root/local/android-ndk-r23c/toolchains/llvm/prebuilt/$host/bin}
-work=${BB2DROID_PAYLOAD_WORK:-$src/out/work}
+# The SoC comes from the device profile (DEVICE, default classic): DEV_SOC_MSM8960 builds the
+# Classic's template into out/, DEV_SOC_MSM8974 the Passport's into out/<device>/ with
+# -DPAYLOAD_SOC_MSM8974. The template reads no other profile value.
+device=${DEVICE:-classic}
+profile=$root/devices/$device/bb10/device-profile.h
+[[ -f $profile ]] || { echo "missing: $profile" >&2; exit 1; }
+if grep -Eq '^#define DEV_SOC_MSM8960 1$' "$profile"; then
+    soc=msm8960 soc_flags=()
+elif grep -Eq '^#define DEV_SOC_MSM8974 1$' "$profile"; then
+    soc=msm8974 soc_flags=(-DPAYLOAD_SOC_MSM8974)
+else
+    echo "$profile names no SoC the payload is written for (DEV_SOC_MSM8960, DEV_SOC_MSM8974)" >&2; exit 1
+fi
+out=$src/out
+[[ $device == classic ]] || out=$src/out/$device
+work=${BB2DROID_PAYLOAD_WORK:-$out/work}
 for tool in clang ld.lld llvm-objcopy llvm-objdump; do
     [[ -x $ndk/$tool ]] || { echo "missing: $ndk/$tool" >&2; exit 1; }
 done
-mkdir -p "$work" "$src/out"
+mkdir -p "$work" "$out"
 work=$(cd "$work" && pwd)
 checks=$work/payload.checks.txt
 : > "$checks"
@@ -50,20 +65,20 @@ variant() { # <work dir> <static-checks.py variant> [extra compiler flags]
     local dir=$1 kind=$2
     shift 2
     mkdir -p "$dir"
-    "$ndk/clang" "${flags[@]}" "$@" -x c -std=gnu11 -c "$src/payload/payload.c" -o "$dir/payload.o"
-    "$ndk/clang" "${flags[@]}" "$@" -x assembler-with-cpp -c "$src/payload/start.S" -o "$dir/start.o"
+    "$ndk/clang" "${flags[@]}" ${soc_flags[@]+"${soc_flags[@]}"} "$@" -x c -std=gnu11 -c "$src/payload/payload.c" -o "$dir/payload.o"
+    "$ndk/clang" "${flags[@]}" ${soc_flags[@]+"${soc_flags[@]}"} "$@" -x assembler-with-cpp -c "$src/payload/start.S" -o "$dir/start.o"
     link "$dir" 0 payload
     link "$dir" 0x93450000 payload-moved
     "$ndk/llvm-objdump" -d "$dir/payload.elf" > "$dir/payload.objdump.txt"
     "$ndk/llvm-readelf" -r "$dir/payload.o" "$dir/start.o" > "$dir/payload.relocs.txt"
-    echo "### template $kind" | tee -a "$checks"
-    python3 -I "$src/static-checks.py" "$dir" "$src/payload/payload.h" "$kind" | tee -a "$checks"
+    echo "### template $kind ($soc)" | tee -a "$checks"
+    python3 -I "$src/static-checks.py" "$dir" "$src/payload/payload.h" "$kind" "$soc" | tee -a "$checks"
     [[ ${PIPESTATUS[0]} == 0 ]] || { echo "static checks failed for the $kind template (see $checks)" >&2; exit 1; }
 }
 variant "$work" v1
 variant "$work/tz" tz -DPAYLOAD_TZ
 
-cp "$work/payload.bin" "$src/out/payload.bin"
-cp "$work/tz/payload.bin" "$src/out/payload-tz.bin"
-(cd "$src/out" && shasum -a 256 payload.bin | tee payload.bin.sha256 && cksum payload.bin &&
+cp "$work/payload.bin" "$out/payload.bin"
+cp "$work/tz/payload.bin" "$out/payload-tz.bin"
+(cd "$out" && shasum -a 256 payload.bin | tee payload.bin.sha256 && cksum payload.bin &&
     shasum -a 256 payload-tz.bin | tee payload-tz.bin.sha256 && cksum payload-tz.bin) | tee -a "$checks"

@@ -33,12 +33,19 @@ Output:
 - `out/payload.bin`: header version 1.
 - `out/payload-tz.bin`: header version 2, the same sources built with `-DPAYLOAD_TZ`. Adds the TrustZone watchdog pet.
 
+The SoC comes from the device profile (`DEVICE`, default `classic`). `DEV_SOC_MSM8960` builds the
+Classic's templates into `out/`, as above. `DEV_SOC_MSM8974` (the Passport) builds them with
+`-DPAYLOAD_SOC_MSM8974` into `out/<device>/`: there the payload pets the AP watchdog page at
+`0xF9017000` (`RST` at +0x04) and counts time on the MPM sleep counter at `0xFC4A3000`, a 32768 Hz
+free-running counter in a page it only reads, and it has no watchdog reprogramming sequence. The
+MSM8960 build is byte for byte what it was before the switch existed.
+
 Intermediates go to `out/work/` (`BB2DROID_PAYLOAD_WORK`). The build fails unless every static check passes:
 
 1. Object relocations are pc-relative.
 2. The image linked at another base has the same bytes.
 3. The privileged instructions are exactly the expected list, all of them in `start.S`. No `svc`, no VFP/NEON, no other coprocessor access; `smc` only in the version 2 template, once.
-4. Every constant of `0x10000` or more in the code is on an allow list, so the only device address in the code is the KPSS timer block. No value that falls in a forbidden page appears anywhere in the file.
+4. Every constant of `0x10000` or more in the code is on an allow list, so the only device addresses in the code are the SoC's: the KPSS timer block on the MSM8960, the AP watchdog page and the MPM counter page on the MSM8974. No value that falls in a forbidden page appears anywhere in the file (on the MSM8974 the shared IMEM and ramdump pages; its reset_info and preserved-memory TOC pages lie too close to 0 for that scan, and the header's deny ranges keep the payload off them).
 5. Header words, sizes, alignment and table layout.
 
 ## Test

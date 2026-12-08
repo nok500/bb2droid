@@ -20,6 +20,10 @@
 /* Not every value is measured: DEV_KPSS_BASE and DEV_SCM_WINDOWS are missing. */
 #define DEV_PROFILE_COMPLETE 0
 
+/* The SoC family: the payload is built for its AP watchdog page and MPM clock, and tools with
+ * MSM8960 register addresses in their code are not built for it. */
+#define DEV_SOC_MSM8974 1
+
 /* RAM, inclusive: the window every address a handoff blob writes must lie in. Two banks,
  * 0x00000000..0x5FFFFFFF and 0x80000000..0xDFFFFFFF; the hole between them is the first deny
  * range. */

@@ -11,7 +11,9 @@
  *   - the relocation destinations named in the header (after the checks below)
  *   - the KPSS watchdog: RST <- 1 (pet), and the BlackBerry reprogram sequence only when a flag
  *     asks for it. No other device register. The KPSS base is a constant of this file, not a
- *     header value: the header can only switch it off.
+ *     header value: the header can only switch it off. An MSM8974 build (PAYLOAD_SOC_MSM8974)
+ *     writes only RST <- 1 of its AP watchdog page and has no reprogram sequence; it reads its
+ *     clock, the MPM sleep counter, from a second page it never writes.
  *   - (PAYLOAD_TZ builds, F_TZ_PET) the first TZ_BUF_BYTES of the stock SCM buffer page the loader
  *     names in its token table, after the checks of tz_page_ok(), followed by `smc`
  * A write target must lie in [H_RAM_LO, H_RAM_LAST], outside every deny range of the header and
@@ -21,6 +23,28 @@
  * No division, no 64-bit arithmetic, no library call, no pointer stored in data.
  */
 #include "payload.h"
+
+/* The timer and watchdog registers of the SoC the build is for. On the MSM8960 one KPSS block
+ * holds both: the DGT timer and the AP watchdog. On the MSM8974 the AP watchdog has a page of its
+ * own and the clock is the MPM sleep counter in another; it has no enable or match register and
+ * wraps at 2^32, which the unsigned difference in time_poll() handles with a period of 0. */
+#ifdef PAYLOAD_SOC_MSM8974
+#define SOC_WDT_BASE M74_WDT_BASE
+#define SOC_WDT_RST M74_WDT_RST
+#define SOC_WDT_EN M74_WDT_EN
+#define SOC_WDT_STS M74_WDT_STS
+#define SOC_WDT_BARK M74_WDT_BARK
+#define SOC_WDT_BITE M74_WDT_BITE
+#define SOC_CLOCK_COUNT(kpss) (M74_MPM_BASE + M74_MPM_COUNT)
+#else
+#define SOC_WDT_BASE KPSS_BASE
+#define SOC_WDT_RST KPSS_WDT_RST
+#define SOC_WDT_EN KPSS_WDT_EN
+#define SOC_WDT_STS KPSS_WDT_STS
+#define SOC_WDT_BARK KPSS_WDT_BARK
+#define SOC_WDT_BITE KPSS_WDT_BITE
+#define SOC_CLOCK_COUNT(kpss) ((kpss) + KPSS_DGT_COUNT)
+#endif
 
 #pragma GCC visibility push(hidden)
 
@@ -124,7 +148,7 @@ static u32 header_ok(u32 mem_size)
         H(H_SEG_OFF) != H_SEG || H(H_DENY_OFF) != H_DENY || H(H_RT_OFF) != H_RT ||
         H(H_RT_SIZE_F) != H_RT_SIZE)
         return 0;
-    if (H(H_KPSS_BASE) != 0 && H(H_KPSS_BASE) != KPSS_BASE)
+    if (H(H_KPSS_BASE) != 0 && H(H_KPSS_BASE) != SOC_WDT_BASE)
         return 0;
 #ifdef PAYLOAD_TZ
     /* the last deny slot is the buffer window: it must not also count as a deny range, and the
@@ -153,16 +177,22 @@ static void time_init(void)
         S.tstate = TMR_NONE;
         return;
     }
+#ifdef PAYLOAD_SOC_MSM8974
+    enable = 1;                                 /* the MPM counter always runs */
+    S.tpm = H(H_TICKS_PER_MS);
+    S.period = H(H_TIMER_PERIOD);
+#else
     enable = rd32(kpss + KPSS_DGT_EN);
     S.tpm = H(H_TICKS_PER_MS);
     S.period = H(H_TIMER_PERIOD);
     if (!S.period && (enable & 2))              /* clear-on-match: the count wraps at MATCH */
         S.period = rd32(kpss + KPSS_DGT_MATCH);
+#endif
     if (!(enable & 1) || !S.tpm) {
         S.tstate = TMR_DISABLED;
         return;
     }
-    S.tprev = rd32(kpss + KPSS_DGT_COUNT);
+    S.tprev = rd32(SOC_CLOCK_COUNT(kpss));
 }
 
 /* One timer read. Ticks since the previous read are accumulated; a count below the previous one
@@ -174,7 +204,7 @@ static void time_poll(void)
     u32 now, prev = S.tprev, delta, tpm = S.tpm;
     if (S.tstate)
         return;
-    now = rd32(S.kpss + KPSS_DGT_COUNT);
+    now = rd32(SOC_CLOCK_COUNT(S.kpss));
     if (now == prev) {
         if (++S.same >= S.stuck_limit)
             S.tstate = TMR_STUCK;
@@ -227,7 +257,7 @@ static u32 wait_ms(u32 ms)
 static void wdt_pet(void)
 {
     if (S.kpss) {
-        wr32(S.kpss + KPSS_WDT_RST, 1);
+        wr32(S.kpss + SOC_WDT_RST, 1);
         S.pets++;
     }
 }
@@ -237,6 +267,12 @@ static void wdt_pet(void)
 static u32 wdt_program(u32 bark, u32 bite)
 {
     u32 kpss = S.kpss;
+#ifdef PAYLOAD_SOC_MSM8974
+    (void)kpss;
+    (void)bark;
+    (void)bite;
+    return 0;                                   /* the stock MSM8974 sequence is not known */
+#else
     if (!kpss || !bite || bark <= bite)
         return 0;
     wr32(kpss + KPSS_UNK00, 0x10);
@@ -246,6 +282,7 @@ static u32 wdt_program(u32 bark, u32 bite)
     wr32(kpss + KPSS_WDT_BITE, bite);
     wr32(kpss + KPSS_WDT_EN, 1);
     return 1;
+#endif
 }
 
 /* ------------------------------------------------------------------ trace */
@@ -460,7 +497,7 @@ static void final(u32 reason)
         }
         aux(AUX_TICKS, tick + 1);
         if (S.kpss)
-            aux(AUX_WDT_STS_NOW, rd32(S.kpss + KPSS_WDT_STS));
+            aux(AUX_WDT_STS_NOW, rd32(S.kpss + SOC_WDT_STS));
         trace(ST_TICK, tick, mode);
         tick++;
         if (!reported && S.ms - start >= H(H_FINAL_WAIT_MS)) {
@@ -702,7 +739,7 @@ void payload_main(u32 base, u32 cpsr, u32 sctlr, u32 mem_size)
     flags = H(H_FLAGS);
     kpss = S.kpss = H(H_KPSS_BASE);
     if (kpss) {
-        sts = rd32(kpss + KPSS_WDT_STS);
+        sts = rd32(kpss + SOC_WDT_STS);
         if (flags & F_WDT_PET)
             wdt_pet();                          /* first thing: from here the bark is 50 s away */
     }
@@ -720,13 +757,15 @@ void payload_main(u32 base, u32 cpsr, u32 sctlr, u32 mem_size)
     for (i = 0; i < RT_WORDS; i++)
         aux(AUX_RT_WORDS + i, H(H_RT_WORDS + 4 * i));
     if (kpss) {
-        aux(AUX_WDT_EN, rd32(kpss + KPSS_WDT_EN));
+        aux(AUX_WDT_EN, rd32(kpss + SOC_WDT_EN));
         aux(AUX_WDT_STS, sts);
-        aux(AUX_WDT_BARK, rd32(kpss + KPSS_WDT_BARK));
-        aux(AUX_WDT_BITE, rd32(kpss + KPSS_WDT_BITE));
+        aux(AUX_WDT_BARK, rd32(kpss + SOC_WDT_BARK));
+        aux(AUX_WDT_BITE, rd32(kpss + SOC_WDT_BITE));
+#ifndef PAYLOAD_SOC_MSM8974
         aux(AUX_WDT_88, rd32(kpss + KPSS_UNK88));
         aux(AUX_DGT_EN, rd32(kpss + KPSS_DGT_EN));
         aux(AUX_DGT_MATCH, rd32(kpss + KPSS_DGT_MATCH));
+#endif
     }
     aux(AUX_PERIOD, S.period);
     aux(AUX_TMR_STATE, S.tstate);

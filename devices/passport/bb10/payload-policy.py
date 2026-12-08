@@ -7,9 +7,8 @@
 
 The same memory policy as device-profile.h next to this file, for make-payload.py. The values
 below come from the BB10 RAM map of a Passport (devices/passport/hardware/memory-map.csv); none
-is copied from devices/classic; PMEM_TAIL comes from pmem-object list and toc. SCM_WINDOWS and
-LINUX_BANKS are not set yet, so the raise at the end still stops make-payload.py from loading
-this profile.
+is copied from devices/classic; PMEM_TAIL comes from pmem-object list and toc. SCM_WINDOWS is not
+set yet, so the raise at the end still stops make-payload.py from loading this profile.
 
   RAM_LO, RAM_LAST   first and last physical address of RAM
   HARD_DENY          list of four (first, last, description): ranges a blob never writes
@@ -35,7 +34,9 @@ RING_HALVES = (0x00005000, 0x00009000)        # ringbuffer and inactive_ringbuff
 RING_LEN = 0x4000
 # SCM_WINDOWS: not measured; part of the TrustZone watchdog study.
 SCM_DENY = 1                                  # index in HARD_DENY of the range those windows are cut out of
-# LINUX_BANKS: not decided. It follows the kernel's memory layout (where it is loaded, which
-# part of the low bank it can use), which the MSM8974 kernel series has yet to settle.
-raise RuntimeError("devices/passport is partly measured: SCM_WINDOWS and LINUX_BANKS are missing "
+# The high bank only, for the first kernels: a 3.4 kernel loaded at 0x80008000 takes its
+# PHYS_OFFSET from there and cannot use the RAM below it. The free low RAM (0x11850200..0x5FFFFFFF)
+# can be added later by a kernel change (devices/passport/README.md, "Decisions").
+LINUX_BANKS = [(0x80000000, 0xDFFFFFFF)]
+raise RuntimeError("devices/passport is partly measured: SCM_WINDOWS is missing "
                    "(devices/passport/README.md)")

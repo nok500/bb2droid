@@ -127,6 +127,19 @@
 #define KPSS_WDT_BITE 0x5C
 #define KPSS_UNK88 0x88       /* BlackBerry tests bit 24 */
 
+/* ---- MSM8974 (the Passport, PAYLOAD_SOC_MSM8974 builds): no KPSS block of that kind. The AP
+ * watchdog is a page of its own, and the clock is the MPM sleep counter, a free-running 32-bit
+ * up-counter at 32768 Hz in another page, which the payload only reads. H_KPSS_BASE carries
+ * M74_WDT_BASE or 0, and 0 switches off the clock as well, as on the MSM8960. */
+#define M74_WDT_BASE 0xF9017000
+#define M74_WDT_RST 0x04
+#define M74_WDT_EN 0x08
+#define M74_WDT_STS 0x0C
+#define M74_WDT_BARK 0x10
+#define M74_WDT_BITE 0x14
+#define M74_MPM_BASE 0xFC4A3000
+#define M74_MPM_COUNT 0x00
+
 /* ---- trace: word channel (one 4 KiB page, 1024 words). Not the Linux breadcrumb page: the
  * kernel has its own page and the payload never writes that one. */
 #define WORDS_BYTES 0x1000

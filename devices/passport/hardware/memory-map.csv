@@ -18,7 +18,7 @@ start,end,size_mib,kind,name,linux
 0x0fd80000,0x0fefffff,1.5,keep,modem_shared_efs,
 0x0ff00000,0x100c5e1f,1.77,sysram,sysram,
 0x100c5e20,0x118501ff,23.54,keep,BB10 startup program and boot image,
-0x11850200,0x5fffffff,1255.69,sysram,sysram,not decided
+0x11850200,0x5fffffff,1255.69,sysram,sysram,
 0x60000000,0x7fffffff,512.0,none,not RAM,
-0x80000000,0xdfffffff,1536.0,sysram,sysram,not decided
+0x80000000,0xdfffffff,1536.0,sysram,sysram,bank 1
 0xe0000000,0xffffffff,512.0,none,"not RAM (shared IMEM at 0xfe805000: reset cause, ramdump info)",

@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright The bb2droid Authors
+#
+# gen_init_cpio list for the first /init of passport_handoff_defconfig (CONFIG_INITRAMFS_SOURCE).
+# @INIT@ is replaced by container-build.sh with the built /init.
+dir /dev 0755 0 0
+dir /proc 0755 0 0
+nod /dev/console 0600 0 0 c 5 1
+nod /dev/kmsg 0600 0 0 c 1 11
+nod /dev/null 0666 0 0 c 1 3
+file /init @INIT@ 0755 0 0

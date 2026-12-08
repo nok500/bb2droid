@@ -23,6 +23,7 @@ card. A wrong change can leave a phone that does not start.
 | `bb10/afp-timer` | Passport developer tool: stops and restarts the AFP watchdog's timer (one PMIC register) for the stage 3 handoffs |
 | `bb10/common` | Shared header, symbol check, build image for the BB10 side |
 | `kernel/msm8960` | Kernel recipe: pinned base commit, `patches/` series, build and check scripts |
+| `kernel/msm8974` | Kernel recipe for the Passport (BBAndroids base, `patches/` series); built with `kernel/msm8960`'s image and container script |
 | `android/` | LineageOS build environment, manifests, source patches, ramdisk tool; `android/hosttest` checks the flavour definition and the files that implement it, the firmware import and the Bluetooth address script |
 | `devices/classic/` | Everything specific to the Classic: BB10-side profile, boot configurations, hardware tables, Android device tree |
 | `devices/classic/android/flavours.json` | The definition of the `standard` and `dev` flavours, read by the Android build and the release assembly |

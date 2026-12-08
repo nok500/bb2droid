@@ -32,7 +32,14 @@
 #include <devctl.h>
 #include <stddef.h>
 
+/* pmem-object needs only TrustZone RAM and the preserved-memory region of the profile, so it
+ * may be built with a profile that is not complete yet: it is the tool that measures the rest
+ * of preserved memory (the free tail, the table of contents) on a new phone. */
+#define TIO_PARTIAL_PROFILE
 #include "../common/toolio.h"
+#if !defined(DEV_PMEM_BASE) || !defined(DEV_PMEM_SIZE)
+#error "the device profile lacks the preserved-memory region (DEV_PMEM_BASE, DEV_PMEM_SIZE)"
+#endif
 
 #define PMEM_DEV "/dev/preservedmem"
 #define PMEM_SHM_DIR "/dev/shmem/"

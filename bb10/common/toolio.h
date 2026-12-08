@@ -26,6 +26,17 @@
 
 #include "device-profile.h"
 
+/* A profile that is not complete (devices/<device>/bb10/device-profile.h says so) stops the build
+ * of every tool, unless the tool defines TIO_PARTIAL_PROFILE before this file: it then needs only
+ * TrustZone RAM from here, and checks the values it uses itself. A tool with device registers
+ * built into its code never defines it. */
+#if !defined(DEV_PROFILE_COMPLETE) || (DEV_PROFILE_COMPLETE != 1 && !defined(TIO_PARTIAL_PROFILE))
+#error "the device profile is not complete, and this tool needs all of it (devices/<device>/README.md)"
+#endif
+#if !defined(DEV_TZ_RAM_FIRST) || !defined(DEV_TZ_RAM_LAST)
+#error "the device profile lacks TrustZone RAM (DEV_TZ_RAM_FIRST, DEV_TZ_RAM_LAST)"
+#endif
+
 #define TIO_PAGE 0x1000u
 
 /* TrustZone RAM (asinfo "tz"). A non-secure read may raise an external abort, so the

@@ -10,12 +10,15 @@
  * it (devices/passport/hardware/memory-map.csv). None is copied from devices/classic: on this
  * phone RAM starts at address 0, and preserved memory lies at the bottom of it. The timer block,
  * the free tail of preserved memory and the SCM buffer windows are not measured yet, so the
- * #error below still stops every build that selects this profile (DEVICE=passport).
+ * profile says it is incomplete: bb10/common/toolio.h and bb10/loader/loader-handoff.h then stop
+ * the build of every tool but pmem-object, which needs only TrustZone RAM and the region, and
+ * reads the free tail and the table of contents from the phone.
  */
 #ifndef BB2DROID_DEVICE_PROFILE_H
 #define BB2DROID_DEVICE_PROFILE_H
 
-#error "devices/passport is partly measured: DEV_KPSS_BASE, DEV_PMEM_TAIL_* and DEV_SCM_WINDOWS are missing (devices/passport/README.md)"
+/* Not every value is measured: DEV_KPSS_BASE, DEV_PMEM_TAIL_* and DEV_SCM_WINDOWS are missing. */
+#define DEV_PROFILE_COMPLETE 0
 
 /* TrustZone RAM (asinfo "tz_non_reloc"). A non-secure read of it may raise an external abort. */
 #define DEV_TZ_RAM_FIRST 0x0FC00000u

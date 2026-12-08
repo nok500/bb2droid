@@ -15,6 +15,8 @@
 
 #error "devices/_template is a skeleton: copy it to devices/<name> and fill in the values"
 
+/* DEV_PROFILE_COMPLETE: 1 when every name below is defined. With 0, a partly measured profile
+ * builds only pmem-object, which needs TrustZone RAM and the preserved-memory region. */
 /* TrustZone RAM, inclusive: DEV_TZ_RAM_FIRST, DEV_TZ_RAM_LAST */
 /* Timer and watchdog block: DEV_KPSS_BASE */
 /* Preserved-memory region and its unused tail (inclusive): DEV_PMEM_BASE, DEV_PMEM_SIZE,

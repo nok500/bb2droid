@@ -18,6 +18,11 @@
 /* The device profile: devices/<device>/bb10, put on the include path by the build (DEVICE). */
 #include "device-profile.h"
 
+/* The handoff needs every value of the profile: an incomplete one stops the build. */
+#if !defined(DEV_PROFILE_COMPLETE) || DEV_PROFILE_COMPLETE != 1
+#error "the device profile is not complete; the loader needs all of it (devices/<device>/README.md)"
+#endif
+
 #define OWH_MAGIC0 0x48443242u
 #define OWH_MAGIC1 0x424F4C42u
 #define OWH_VERSION 1u

@@ -5,8 +5,9 @@
 
 The device folder for the BlackBerry Passport (SQW100 series, MSM8974AA). Its memory layout is
 measured (`hardware/memory-map.csv`, from `tools/ram-map`), and the memory values of the
-profile in `bb10/` come from it. The rest is not measured yet, so each file in `bb10/` still
-stops the build with an error that names what is missing. Nothing in
+profile in `bb10/` come from it. The rest is not measured yet: `device-profile.h` says so
+(`DEV_PROFILE_COMPLETE 0`), which lets only `pmem-object` be built for this phone, and the other
+two files stop the build with an error that names what is missing. Nothing in
 `devices/classic/` holds for this phone. Read [docs/porting.md](../../docs/porting.md) first.
 
 ## How far this phone is from the Classic
@@ -57,8 +58,9 @@ repository: it describes one handset. Publish only the layout facts that hold fo
 2. **Firmware version**, for the header of every file in `bb10/`.
 3. **Preserved memory's free tail** (`DEV_PMEM_TAIL_*`, `PMEM_TAIL`), and whether its first page
    is its table of contents, as on the Classic (the fourth deny range assumes so): from
-   `pmem-object list` and `toc`, which can be built for this phone once the profile no longer
-   stops the build for the values it does not use.
+   `pmem-object list` and `toc`, both read-only. `DEVICE=passport bash
+   bb10/preserved-memory/build.sh` builds it for this phone; it is the one tool the incomplete
+   profile allows, and it refuses to work when the stock daemon reports another region.
 4. **Stock processes**: which ones service the watchdogs, and under which names; the SCM buffer
    windows (`DEV_SCM_WINDOWS`) belong to that study.
 5. **The memory banks given to Linux** (`LINUX_BANKS`) are a decision of the kernel series, not
@@ -73,7 +75,7 @@ device at all; such a read can hang or reset the phone.
 | File | State |
 |---|---|
 | `hardware/memory-map.csv` | The BB10 RAM map, in the form of the Classic's; the `linux` column is not decided |
-| `bb10/device-profile.h` | Memory values filled in; the timer block, the preserved-memory tail and the SCM windows missing; stops the build |
+| `bb10/device-profile.h` | Memory values filled in; the timer block, the preserved-memory tail and the SCM windows missing; marked incomplete, so only `pmem-object` builds |
 | `bb10/payload-policy.py` | The same memory values; the tail, the SCM windows and the Linux banks missing; raises when loaded |
 | `bb10/tzwdt-firmware-profile.h` | Skeleton; stops the build |
 

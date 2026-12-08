@@ -19,6 +19,9 @@
 #ifndef BB2DROID_DEVICE_PROFILE_H
 #define BB2DROID_DEVICE_PROFILE_H
 
+/* Every value below is measured: every tool may be built with this profile. */
+#define DEV_PROFILE_COMPLETE 1
+
 /* TrustZone RAM (asinfo "tz"). A non-secure read of it may raise an external abort. */
 #define DEV_TZ_RAM_FIRST 0x8F700000u
 #define DEV_TZ_RAM_LAST 0x8F7FFFFFu

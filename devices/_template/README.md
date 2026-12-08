@@ -22,3 +22,10 @@ Only the BB10-side profile has a template so far. The other parts of a device fo
 
 The header skeletons stop the build with `#error` until they are filled in, and the Python
 skeleton raises an error when it is loaded.
+
+A profile can be filled in step by step. `device-profile.h` defines `DEV_PROFILE_COMPLETE`: 1
+once every value is in, 0 while some are missing. With 0, `bb10/common/toolio.h` and
+`bb10/loader/loader-handoff.h` stop the build of every tool except `pmem-object`, which needs
+only TrustZone RAM and the preserved-memory region, and which measures the rest of preserved
+memory on the phone. A tool with device registers built into its code, such as `physmem-read`,
+never builds against an incomplete profile.

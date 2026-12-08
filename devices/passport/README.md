@@ -105,6 +105,9 @@ repository: it describes one handset. Publish only the layout facts that hold fo
    - Still to read on the phone: those registers as BB10 leaves them, with `physmem-read pmicwd`
      (the Passport build sends only the stock SPMI read to `/dev/spmi`, and never reads a pet
      register).
+   - `tools/pmic-wdpause` does the pause and the restore for the stage 3 handoffs (`off`:
+     `-d 6`, then both enable bits must read 0, or both are switched back on; `on`: `-e 6`, then
+     both must read 1). Tested on the computer only.
 6. **The loader's clock and masked section**: done, with the Passport build of the loader
    (`DEVICE=passport bb10/loader/build.sh`), run as root from a folder under `/var/rootdata` after
    `pathtrust`. `handoff-loader info` sees four cores, measures the MPM counter from CPU0 and CPU1

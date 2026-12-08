@@ -114,6 +114,7 @@ host-tests)
     step "register dump host test" tools/register-dump/host-test.sh
     step "audio probe host test" sh tools/audio-probe/hosttest/run.sh
     step "modem probe host test" sh tools/modem-probe/hosttest/run.sh
+    step "PMIC watchdog pause host test" sh tools/pmic-wdpause/hosttest/run.sh
     step "boot picture host test" python3 artwork/boot-picture/host-draw-test.py
     step "sha256-file host test" sh bb10/boot-chooser/hosttest/sum-test.sh
     step "autostart hook failsafe host test" bb10/autostart-hook/hosttest/run.sh

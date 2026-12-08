@@ -137,7 +137,7 @@ static int shim_devctlv(int fd, int dcmd, int sparts, int rparts, const struct i
             fclose(trace);
         }
         *(uint8_t *)rv[1].iov_base = shim_spmi_value(header[0], header[2]);
-        *info = getenv("BB2DROID_FAKE_SPMISTATUS") ? 5 : 0;
+        *info = getenv("BB2DROID_FAKE_SPMISTATUS") ? 0 : 1; /* the bytes read, as the real server */
         return 0;
     }
     if ((unsigned)dcmd != 0xC0040564u || sparts != 1 || rparts != 2 || sv[0].iov_len != 8 ||

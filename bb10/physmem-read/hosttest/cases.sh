@@ -56,12 +56,12 @@ count 'alloc mmap failed errno=1' 3
 if [ "${DEVICE:-classic}" = passport ]; then
     echo "===== MSM8974: no MSM8960 sets; the PM8941 through /dev/spmi ====="
     for c in wdt smem imem rpm gic tlmm "ssbi 2b1"; do run 1 'usage' -- $T $c; done
-    run 0 'spmi s0 0x0857 reg = 0x80 status=0' -- $T spmi 0 857
+    run 0 'spmi s0 0x0857 reg = 0x80 status=1' -- $T spmi 0 857
     also 'SPMI-OK'
     run 0 'read s0 0x0857' -- cat /tmp/spmi-reads.txt
     run 0 'spmi read=4 of 4' -- $T spmi 0 854 4
-    also 'spmi s0 0x0856 reg = 0x08'
-    run 0 'spmi s1 0x0100 reg = 0xff' -- $T spmi 1 100
+    also 'spmi s0 0x0856 reg = 0x08 status=1'
+    run 0 'spmi s1 0x0100 reg = 0xff status=1' -- $T spmi 1 100
     run 0 'spmi read=64 of 64' -- $T spmi 0 ffc0 64
     run 1 'usage' -- $T spmi 0 ffc1 64
     run 1 'usage' -- $T spmi 16 857
@@ -86,7 +86,7 @@ if [ "${DEVICE:-classic}" = passport ]; then
     run 2 'SPMI-FAILED' -- env BB2DROID_FAKE_DEVCTLFAIL=1 $T pmicwd
     also 'DEVCTL-FAILED ret=1'
     run 2 'SPMI-FAILED' -- env BB2DROID_FAKE_SPMISTATUS=1 $T spmi 0 857
-    also 'status=5 \(server error\)'
+    also 'status=0 \(not 1 byte: error\)'
     run 2 'spmi open failed errno=2' -- env BB2DROID_FAKE_NOSPMI=1 $T pmicwd
     run 0 'PEEK-OK' -- $T peek 90000000 2
     run 1 'usage' -- $T bogus

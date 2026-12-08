@@ -595,8 +595,10 @@ static int cmd_spmi(uint32_t slave, const uint32_t *addresses, const char *const
             rc = 2;
             break;
         }
-        out(" 0x%02lx status=%d%s\n", (unsigned long)value, status, status ? " (server error)" : "");
-        if (status) {
+        /* The status is the number of bytes read: stock spmi_read returns it, and the stock
+         * watchdog program takes 1, the length asked for, as success. */
+        out(" 0x%02lx status=%d%s\n", (unsigned long)value, status, status != 1 ? " (not 1 byte: error)" : "");
+        if (status != 1) {
             rc = 2;
             break;
         }

@@ -23,6 +23,7 @@ devices/classic/android/device/lineage.dependencies no-header 1
 artwork/boot-picture/q20_logo.png no-header 1
 # Patch files carry the licence of the project they change.
 kernel/msm8960/patches/*.patch no-header 1
+kernel/msm8974/patches/*.patch no-header 1
 android/patches/*.patch no-header 1
 # Licence texts, notices and texts taken over whole.
 LICENSE no-header 1

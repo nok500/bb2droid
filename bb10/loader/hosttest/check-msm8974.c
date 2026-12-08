@@ -169,7 +169,7 @@ int main(int argc, char **argv)
 
     /* the kernel check: no breadcrumb block, no q20_ramcon= word; the object is not read */
     {
-        uint32_t len = make_atags("ignore_loglevel passport_wdog.init_s=60");
+        uint32_t len = make_atags("ignore_loglevel passport_handoff_wdog.init_s=60");
 
         make_zimage(0, 0, 0);
         CHECK(ow_check_linux(zimage, sizeof(zimage), atags, len, PMEM, PMEM_LEN) == OW_OK);

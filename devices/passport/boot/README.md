@@ -42,7 +42,8 @@ addresses above, which are those of the payload's `kernel` preset.
 
 The three are the driver's defaults, written out because the reading of a run depends on them:
 a reset about 25 s after the handoff's entry means the kernel never reached the driver, about
-145 s that it did and user space did not start, and about 85 s that `/init` ran.
+145 s that it did and user space did not start, and about 85 s that `/init` ran. A reset between 85 s and 145 s may come from the TrustZone watchdog,
+which nobody pets after the handoff; see "Reading a run" in `kernel/msm8974/README.md`.
 
 Every switch of the Classic's kernels and Android image (`q20_*`, `board_q20_*`, `kgsl.*`,
 `androidboot.q20.*`) is refused, `q20_ramcon=` and `q20_park=` among them: this kernel keeps

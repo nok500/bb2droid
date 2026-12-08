@@ -820,7 +820,7 @@ index 0000000..0958f77
 +MACHINE_END
 diff --git a/arch/arm/mach-msm/passport-handoff-wdog.c b/arch/arm/mach-msm/passport-handoff-wdog.c
 new file mode 100644
-index 0000000..45ccaed
+index 0000000..68de3b0
 --- /dev/null
 +++ b/arch/arm/mach-msm/passport-handoff-wdog.c
 @@ -0,0 +1,120 @@
@@ -832,11 +832,11 @@ index 0000000..45ccaed
 + * BB10 left the watchdog running (bark 25 s, bite 26 s) and the handoff's
 + * payload petted it until it jumped to the kernel. This driver writes only
 + * the pet register (+0x04), never the enable, bark or bite registers, every
-+ * passport_wdog.period seconds:
++ * passport_handoff_wdog.period seconds:
 + *
-+ *   - until passport_wdog.kernel_s seconds after it started (default 120);
++ *   - until passport_handoff_wdog.kernel_s seconds after it started (default 120);
 + *   - or, once /init writes to /proc/passport_handoff, until
-+ *     passport_wdog.init_s seconds after that (default 60).
++ *     passport_handoff_wdog.init_s seconds after that (default 60).
 + *
 + * Then it stops, and the watchdog resets the phone 25 s later. Measured from
 + * the handoff's entry, a reset at about 25 s means the kernel did not get

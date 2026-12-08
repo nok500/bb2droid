@@ -24,7 +24,7 @@ of these as they were. So the series adds a machine of its own:
 |---|---|
 | `arch/arm/boot/dts/msm8974-passport-handoff.dts` | The device tree: the interrupt controller, the ARM generic timer and the AP watchdog's pet, nothing else. Its root compatible is `bb2droid,passport-handoff` and names no Qualcomm board, so the SoC code that keys on `qcom,msm8974` (RPM, SMD, clocks, TrustZone calls) stays out of the way |
 | `arch/arm/mach-msm/board-passport-handoff.c` | The machine: interrupt controller and timer from that tree. No SMEM, SMD or RPM, no clock tables, no MPM, no TrustZone call, no SMP operations (so only CPU0 runs; the other three stay in the handoff's stub) |
-| `arch/arm/mach-msm/passport-handoff-wdog.c` | Pets the AP watchdog BB10 left running (bark 25 s), writing only its pet register, for `passport_wdog.kernel_s` seconds (default 120), or for `passport_wdog.init_s` seconds (default 60) after `/init` writes to `/proc/passport_handoff`. Then it stops |
+| `arch/arm/mach-msm/passport-handoff-wdog.c` | Pets the AP watchdog BB10 left running (bark 25 s), writing only its pet register, for `passport_handoff_wdog.kernel_s` seconds (default 120), or for `passport_handoff_wdog.init_s` seconds (default 60) after `/init` writes to `/proc/passport_handoff`. Then it stops |
 | `arch/arm/configs/passport_handoff_defconfig` | The vendor configuration (`lineageos_wseries_defconfig`) with the settings at its end changed: see below |
 
 The configuration differs from the vendor's in what the handoff needs and what would be
@@ -64,6 +64,15 @@ reset, from BB10's reset history afterwards, says how far it got:
 
 A panic stops the petting too, so a reset between these is a kernel that got that far and
 then stopped.
+
+One more thing can end a run early: TrustZone. Nobody pets the TrustZone watchdog after the
+handoff (the kernel makes no TrustZone call, and the loader, without `--tzwdt-state`, hands it
+no state to do so). On the Classic that watchdog resets the phone about 590 s after the last
+stock pet, and stock BB10 pets it every 480 s, so the reset can come as little as about 110 s
+after the handoff's entry. Whether the Passport has such a watchdog, and on what period, is not
+known yet (`devices/passport/README.md`, "Still open"). Until it is, a reset after 85 s and
+before about 145 s may be TrustZone's rather than the kernel's; BB10's reset history
+afterwards names the cause (`err_fatal__krait_wd` is the AP watchdog's bark).
 
 ## Build
 

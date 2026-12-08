@@ -35,9 +35,10 @@ What that means for the rest of the repository:
   run them with models of those two pages. The loader parks each of the three other cores in a
   slot of its own in the park page; on this phone it runs `handoff --check` and the rehearsal,
   and refuses a real run until the PMIC watchdog below is understood.
-- **PMIC watchdog.** `physmem-read ssbi` and `pmicwd`, and the kernel's PMIC watchdog driver,
-  talk to the PM8922 over SSBI. The Passport needs an SPMI version of both; what the stock
-  software does is in stage 5 below.
+- **PMIC watchdogs.** `physmem-read ssbi` and `pmicwd`, and the kernel's TFT watchdog driver,
+  talk to the PM8922 over SSBI. The Passport's PM8941 has two watchdogs on SPMI, the PMIC one
+  and the thermal one (`AFP`, the Classic's TFT), and a handoff pauses both (stage 5 below);
+  `physmem-read` reads them, and the kernel needs an SPMI driver of its own.
 - **TrustZone watchdog.** Not studied. Whether the Passport firmware has one of the same design,
   and which stock processes service it, is the first open question (see
   `bb10/tzwdt-firmware-profile.h`).
@@ -77,25 +78,33 @@ repository: it describes one handset. Publish only the layout facts that hold fo
    windows (`DEV_SCM_WINDOWS`) belong to that study. The PMIC watchdog part is read, from the
    stock `/proc/boot/watchdog` (the same program as the Classic's, `watchdog-msm8960`, built
    2015-07-23) and its log, not yet from the PMIC itself:
-   - One process, `/proc/boot/watchdog -U 64:64`, pets three watchdogs every 50 s: the AP
-     watchdog (`Krait`), the PMIC watchdog (`PMIC`) and the charger's (`AFP`, the "TFT" one).
-     There is no `/dev/pmic`; it reaches the PM8941 through `/dev/spmi`, with a devctl the
-     tool sends itself: read `0xC01C0502`, write `0x801C0501`, read-modify-write `0xC01C050A`.
-     Each sends a 28-byte header (slave id, a second word, 0 here, the register address and the
-     length) and the data.
-   - The PMIC watchdog is the power-on block's, in slave 0, laid out as in the Linux
-     `qpnp-power-on` driver: bark timer `0x854`, bite timer `0x855`, reset type `0x856`,
-     enable `0x857` (bit 7), pet `0x858` (write 1). The tool disables it, writes the timers
-     and the reset type, and enables it again; a pet is the one write to `0x858`.
-   - Its masks for `-d` and `-e` are 1 the AP watchdog, 2 the PMIC watchdog and 4 the charger's.
-     The Classic's boot chooser pauses with `-d 4`, which on the Classic's SSBI path is the
-     register the Classic calls the PMIC watchdog (`0x2B1`); on this phone 4 is the charger's,
-     so the pause is `-d 2`, and the check is a read of `0x857`. The tool takes a different path
-     on an ASIC family of 1, which the MSM8974's QTimer at `0xF9021000` suggests this phone is.
-     Not yet confirmed, and nothing has been paused or written.
-   - Still to read on the phone: `0x854`–`0x857` (the timers the stock software sets, and
-     whether the watchdog is on), with `physmem-read pmicwd`, which the Passport build has for
-     this: it sends only the stock SPMI read to `/dev/spmi`.
+   - One process, `/proc/boot/watchdog -U 64:64`, pets three watchdogs every 50 s, which it
+     calls `Krait` (the AP watchdog), `PMIC` and `AFP`. There is no `/dev/pmic`; it reaches the
+     PM8941 through `/dev/spmi`, with a devctl the tool sends itself: read `0xC01C0502`, write
+     `0x801C0501`, read-modify-write `0xC01C050A`. Each sends a 28-byte header (slave id, a
+     second word, 0 here, the register address and the length) and the data.
+   - Its watchdogs are a list of descriptions in the program, with the times it sets:
+
+     | Name | Mask bit | Registers (SPMI slave 0) | Bark | Bite |
+     |---|---|---|---|---|
+     | `Krait` | 1 | the AP watchdog, `0xF9017000` | 25 s | 26 s |
+     | `PMIC` | 2 | power-on block: bark `0x854`, bite `0x855` (seconds), reset type `0x856`, enable `0x857` bit 7, pet `0x858` | 100 s | 1 s after the bark |
+     | `AFP` | 4 | enable `0x86B` bit 7, bark and bite codes `0x1645` (behind the unlock register `0x16D0`), pet `0x1644` | 120 s | 2 s after the bark |
+
+     `AFP` is the one the program calls TFT on the Classic, and it reports AFP's bark as the
+     thermal watchdog's; the Classic's `0x2B1`, which its boot chooser pauses with `-d 4`, is the
+     same watchdog on the PM8922. The PMIC watchdog is a second one, which the Classic's handoff
+     does not pause.
+   - `-d <mask>` and `-e <mask>` go, on this SoC, through the same loop as the normal start: for
+     each watchdog whose bit is set it first configures it (the PMIC one: off, then `0x854` to
+     `0x856` written; AFP: `0x1645` and `0x1646` written only if they differ from the times),
+     then disables or enables it with one write of the enable register.
+   - So a handoff on this phone pauses both PMIC watchdogs, `watchdog -d 6`, and checks that
+     `0x857` and `0x86B` read with bit 7 clear; the AP watchdog stays on and the payload pets it.
+     Read from the program only; nothing has been paused or written.
+   - Still to read on the phone: those registers as BB10 leaves them, with `physmem-read pmicwd`
+     (the Passport build sends only the stock SPMI read to `/dev/spmi`, and never reads a pet
+     register).
 6. **The loader's clock and masked section**: done, with the Passport build of the loader
    (`DEVICE=passport bb10/loader/build.sh`), run as root from a folder under `/var/rootdata` after
    `pathtrust`. `handoff-loader info` sees four cores, measures the MPM counter from CPU0 and CPU1

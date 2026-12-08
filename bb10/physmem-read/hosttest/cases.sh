@@ -72,12 +72,17 @@ if [ "${DEVICE:-classic}" = passport ]; then
     rm -f /tmp/spmi-reads.txt
     run 0 'PMICWD-OK' -- $T pmicwd
     also 'pmicwd PON type=0x01 subtype=0x01'
-    also 'pmicwd 0x857=0x80 enable\(b7\)=1; 0x854=0x1f 0x855=0x0a 0x856=0x08 reset-type\(b3:0\)=8'
-    also 'spmi read=6 of 6'
+    also 'pmicwd PMIC 0x857=0x80 enable\(b7\)=1; 0x854=0x1f 0x855=0x0a 0x856=0x08 reset-type\(b3:0\)=8'
+    also 'pmicwd AFP 0x86B=0x80 enable\(b7\)=1; 0x1645=0x07 bark-code\(b1:0\)=3 bite-code\(b3:2\)=1 0x1646=0x46; block type=0x04 subtype=0x05'
+    also 'spmi read=11 of 11'
     run 0 'read s0 0x0857' -- cat /tmp/spmi-reads.txt
     count 'read s0 0x0858' 0
-    count 'read s0' 6
-    run 0 'enable\(b7\)=0' -- env BB2DROID_FAKE_WDOFF=1 $T pmicwd
+    count 'read s0 0x1644' 0
+    count 'read s0' 11
+    run 0 'PMIC 0x857=0x00 enable\(b7\)=0' -- env BB2DROID_FAKE_WDOFF=1 $T pmicwd
+    also 'AFP 0x86B=0x80 enable\(b7\)=1'
+    run 0 'AFP 0x86B=0x00 enable\(b7\)=0' -- env BB2DROID_FAKE_AFPOFF=1 $T pmicwd
+    also 'PMIC 0x857=0x80 enable\(b7\)=1'
     run 2 'SPMI-FAILED' -- env BB2DROID_FAKE_DEVCTLFAIL=1 $T pmicwd
     also 'DEVCTL-FAILED ret=1'
     run 2 'SPMI-FAILED' -- env BB2DROID_FAKE_SPMISTATUS=1 $T spmi 0 857

@@ -106,6 +106,8 @@ static uint8_t shim_spmi_value(uint32_t slave, uint32_t address)
     case 0x855: return 0x0A;
     case 0x856: return 0x08;
     case 0x857: return getenv("BB2DROID_FAKE_WDOFF") ? 0x00 : 0x80;
+    case 0x86B: return getenv("BB2DROID_FAKE_AFPOFF") ? 0x00 : 0x80;
+    case 0x1645: return 0x07;
     default: return (uint8_t)address;
     }
 }

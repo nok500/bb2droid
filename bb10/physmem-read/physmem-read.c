@@ -12,7 +12,8 @@
  *     pmicwd                        SSBI 0x2B1 0x002 0x0E8 0x019 0x01A 0x01C 0x218
  *   and for an MSM8974 profile (the PM8941 on SPMI):
  *     spmi <slave> <reg hex> [count] PMIC register read through /dev/spmi
- *     pmicwd                        the power-on block's PMIC watchdog, slave 0, 0x804 0x805 0x854..0x857
+ *     pmicwd                        the PMIC and thermal (AFP) watchdogs, slave 0: 0x804 0x805
+ *                                   0x854..0x857 0x86B 0x1604 0x1605 0x1645 0x1646
  *
  * The predefined sets, tlmm, ssbi and pmicwd hold MSM8960 and PM8922 addresses, so they are
  * built only for a profile that says DEV_SOC_MSM8960; an MSM8974 profile gets spmi and its own
@@ -620,15 +621,23 @@ static int cmd_spmi_range(uint32_t slave, uint32_t first, uint32_t count)
     return tio_end(rc, rc == 0 ? "SPMI-OK" : "SPMI-FAILED");
 }
 
-/* The PMIC watchdog of the PM8941's power-on block (slave 0, peripheral 0x08), as the stock
- * watchdog program sets it: bark timer 0x854, bite timer 0x855, reset type 0x856, enable 0x857
- * bit 7. The pet register 0x858 is never read. 0x804 and 0x805 are the block's type and subtype. */
+/* The two PM8941 watchdogs the stock watchdog program runs besides the AP watchdog, both in
+ * slave 0, as it sets them:
+ *   PMIC: the power-on block's (peripheral 0x08): bark 0x854 and bite 0x855 in seconds, reset
+ *         type 0x856, enable 0x857 bit 7, pet 0x858. Its masks' bit 1 (watchdog -d 2).
+ *   AFP:  the one it calls TFT on the Classic and whose bark it reports as the thermal
+ *         watchdog's: enable 0x86B bit 7, bark and bite codes in 0x1645 (b1:0 and b3:2), 0x1646,
+ *         pet 0x1644. Its masks' bit 2 (watchdog -d 4, as on the Classic).
+ * The pet registers 0x858 and 0x1644 are never read. 0x804/0x805 and 0x1604/0x1605 are the two
+ * peripherals' type and subtype. */
 static int cmd_pmicwd_spmi(void)
 {
-    static const uint32_t addresses[] = { 0x804, 0x805, 0x854, 0x855, 0x856, 0x857 };
+    static const uint32_t addresses[] = { 0x804, 0x805, 0x854, 0x855, 0x856, 0x857,
+                                          0x86B, 0x1604, 0x1605, 0x1645, 0x1646 };
     static const char *const names[] = {
         "PON-type", "PON-subtype", "PMIC-wdog-S1(bark)", "PMIC-wdog-S2(bite)", "PMIC-wdog-S2-ctl(reset-type)",
-        "PMIC-wdog-S2-ctl2(enable)",
+        "PMIC-wdog-S2-ctl2(enable)", "AFP-wdog-ctl(enable)", "AFP-block-type", "AFP-block-subtype",
+        "AFP-wdog-timers", "AFP-wdog-0x46",
     };
     uint8_t values[sizeof(addresses) / sizeof(addresses[0])];
     int rc = cmd_spmi(0, addresses, names, sizeof(addresses) / sizeof(addresses[0]), values);
@@ -636,8 +645,13 @@ static int cmd_pmicwd_spmi(void)
     if (rc)
         return tio_end(rc, "SPMI-FAILED");
     out("PHYSMEM pmicwd PON type=0x%02x subtype=0x%02x (0x01 = the power-on block)\n", values[0], values[1]);
-    out("PHYSMEM pmicwd 0x857=0x%02x enable(b7)=%u; 0x854=0x%02x 0x855=0x%02x 0x856=0x%02x reset-type(b3:0)=%u\n",
+    out("PHYSMEM pmicwd PMIC 0x857=0x%02x enable(b7)=%u; 0x854=0x%02x 0x855=0x%02x 0x856=0x%02x "
+        "reset-type(b3:0)=%u (stock: bark 100 s, bite 1 s)\n",
         values[5], values[5] >> 7 & 1, values[2], values[3], values[4], values[4] & 0x0F);
+    out("PHYSMEM pmicwd AFP 0x86B=0x%02x enable(b7)=%u; 0x1645=0x%02x bark-code(b1:0)=%u bite-code(b3:2)=%u "
+        "0x1646=0x%02x; block type=0x%02x subtype=0x%02x (stock: bark code 3, bite code 1)\n",
+        values[6], values[6] >> 7 & 1, values[9], values[9] & 3, values[9] >> 2 & 3, values[10], values[7],
+        values[8]);
     return tio_end(0, "PMICWD-OK");
 }
 #endif /* DEV_SOC_MSM8974 */

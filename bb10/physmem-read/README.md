@@ -55,7 +55,7 @@ that it is the only devctl code in the image:
 | Command | What it reads |
 |---|---|
 | `spmi <slave> <reg hex> [count]` | PMIC registers of slave 0 to 15, address 0x0000 to 0xFFFF, up to 64 |
-| `pmicwd` | The power-on block's type and subtype (0x804, 0x805) and its PMIC watchdog (0x854 to 0x857: bark, bite, reset type, enable), decoded. The pet register 0x858 is never read |
+| `pmicwd` | The two PM8941 watchdogs, decoded: the PMIC watchdog of the power-on block (type and subtype 0x804, 0x805; bark, bite, reset type, enable 0x854 to 0x857) and the thermal one the stock program calls AFP (enable 0x86B; 0x1604, 0x1605; bark and bite codes 0x1645, 0x1646). The pet registers 0x858 and 0x1644 are never read |
 
 `DEVICE=passport bb10/physmem-read/hosttest/build-and-run.sh` runs the MSM8974 build's host test.
 

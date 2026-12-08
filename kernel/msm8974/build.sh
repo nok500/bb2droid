@@ -15,7 +15,10 @@
 #   JOBS            make -j value (default 4)
 #   KERNEL_REPO     default https://github.com/BBAndroids/android_kernel_blackberry_msm8974
 #   KERNEL_COMMIT   pinned base commit (default: a commit of the lineage-18.1 branch)
-#   OUT_NAME        name of the result and build directory (default: the defconfig name)
+#   CONFIG_FRAGMENT configuration fragment in this folder merged after the defconfig, e.g.
+#                   checkpoints.config (patch 0002's timing checkpoints)
+#   OUT_NAME        name of the result and build directory (default: the defconfig name;
+#                   give one when a fragment is merged)
 #   CLEAN=1         delete that build directory and build from scratch
 #   BB2DROID_KERNEL_VOLUME  Docker volume holding the kernel tree and the build directories
 #                   (default bb2droid-kernel8974-src; not the Classic's, which holds another tree)
@@ -47,7 +50,7 @@ docker volume create "$VOLUME" >/dev/null
 {
     echo "# kernel/msm8974 build.sh"
     echo "# start: $(date '+%Y-%m-%d %H:%M:%S %Z')"
-    echo "# defconfig=$DEFCONFIG out=$OUT_NAME targets=$TARGETS jobs=$JOBS"
+    echo "# defconfig=$DEFCONFIG fragment=${CONFIG_FRAGMENT:-} out=$OUT_NAME targets=$TARGETS jobs=$JOBS"
     echo "# repo=$KERNEL_REPO commit=$KERNEL_COMMIT"
     echo "# image=$IMAGE ($(docker image inspect -f '{{.Id}}' "$IMAGE")) volume=$VOLUME"
     rc=0
@@ -63,6 +66,7 @@ docker volume create "$VOLUME" >/dev/null
         -e TARGETS="$TARGETS" \
         -e JOBS="$JOBS" \
         -e CLEAN="${CLEAN:-0}" \
+        -e CONFIG_FRAGMENT="${CONFIG_FRAGMENT:-}" \
         -e PATCHES=1 \
         -e INIT_SRC=passport-init.c \
         "$IMAGE" sh /common/container-build.sh || rc=$?

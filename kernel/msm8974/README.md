@@ -11,7 +11,10 @@ The kernel the Passport's handoff will start (porting stage 4). Like
 - **Series**: `patches/*.patch`, applied in order with `git am`. Each file a patch creates is
   GPL-2.0-only.
 
-Nothing here has run on a phone yet.
+On the phone (2026-12-08): the first kernel's run reset 26 s after the handoff's entry, and
+[`jump-probe/`](jump-probe/README.md), a stand-in entered the same way, showed that the payload
+enters a kernel at `0x80008000`. So the kernel stops before its watchdog driver; the timing
+checkpoints below find where.
 
 ## The first kernel: `passport_handoff_defconfig`
 
@@ -58,7 +61,7 @@ reset, from BB10's reset history afterwards, says how far it got:
 
 | Reset after entry | Meaning |
 |---|---|
-| about 25 s | the kernel never reached the watchdog driver (or the payload never jumped) |
+| about 25 s | the kernel never reached the watchdog driver (jump-probe showed that the payload jumps) |
 | about `kernel_s` + 25 s (145 s) | the kernel started and petted, but `/init` never wrote |
 | about `init_s` + 25 s (85 s) | user space ran |
 
@@ -73,6 +76,37 @@ after the handoff's entry. Whether the Passport has such a watchdog, and on what
 known yet (`devices/passport/README.md`, "Still open"). Until it is, a reset after 85 s and
 before about 145 s may be TrustZone's rather than the kernel's; BB10's reset history
 afterwards names the cause (`err_fatal__krait_wd` is the AP watchdog's bark).
+
+### Timing checkpoints: `checkpoints.config`
+
+Patch 0002 adds `CONFIG_BB2DROID_PASSPORT_CHECKPOINTS`, off unless the configuration fragment
+`checkpoints.config` sets it. At seven points of the early start the kernel pets the AP watchdog
+every 2 s for 10 s and goes on, so a kernel that stops after checkpoint k and before k + 1
+resets about 25 + 10 × k seconds after the handoff's entry:
+
+| k | Where | Reset after entry if it stops there |
+|---|---|---|
+| 1 | the decompressor's start (`arch/arm/boot/compressed/head.S`) | about 35 s |
+| 2 | the decompressor, after unpacking, before it enters the kernel | about 45 s |
+| 3 | the kernel's entry (`stext`) | about 55 s |
+| 4 | `setup_arch`, after `paging_init` | about 65 s |
+| 5 | `start_kernel`, after `time_init` | about 75 s |
+| 6 | `start_kernel`, after `calibrate_delay` (the timer's interrupt works) | about 85 s |
+| 7 | `kernel_init`, before the initcalls | about 95 s |
+
+After checkpoint 7 the watchdog driver takes over as above, 70 s later than without the
+checkpoints: about 95 s + `kernel_s` without `/init`, and about 95 s + `init_s` with it (later
+than TrustZone's possible reset, which the reset history names). Checkpoints 1 to 3 run with the
+MMU off on physical addresses, built with `movw`/`movt` (no literal pool); 4 to 7 use a static
+mapping of the watchdog's and the MPM counter's pages at `0xFA0E0000` and `0xFA0E1000`, added
+by the board's `map_io`. Time comes from the MPM sleep counter, only read; the pet register is
+the only address written.
+
+```sh
+CONFIG_FRAGMENT=checkpoints.config OUT_NAME=passport_handoff_checkpoints kernel/msm8974/build.sh
+DEVICE=passport BB2DROID_BUNDLE_KERNEL=kernel/msm8974/out/passport_handoff_checkpoints \
+    sh bb10/loader/make-boot-bundle.sh <pmem-base> <run id>
+```
 
 ## Build
 

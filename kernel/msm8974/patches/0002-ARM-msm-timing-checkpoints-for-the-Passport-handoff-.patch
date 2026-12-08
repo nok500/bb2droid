@@ -1,0 +1,372 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bb2droid build <build@localhost>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: timing checkpoints for the Passport handoff kernel
+
+The first start of the Passport's handoff kernel ended in the AP
+watchdog's reset 26 s after the handoff's entry, and a stand-in kernel
+showed that the handoff's payload enters the kernel: the kernel stops
+before its watchdog driver, with no console and no RAM that survives
+the reset to say where.
+
+With CONFIG_BB2DROID_PASSPORT_CHECKPOINTS, the kernel pets the AP
+watchdog for 10 s at seven points of its early start and goes on, so
+that the time of the reset says the last point reached: two in the
+decompressor and one at the kernel's entry, with the MMU off and
+physical addresses, and four in setup_arch, start_kernel and
+kernel_init, through a static mapping of the watchdog's and the MPM
+counter's pages that the board adds. Time comes from the MPM sleep
+counter, which is only read; the pet register is the only address
+written. The option is off unless a configuration fragment sets it.
+---
+ arch/arm/boot/compressed/head.S               |  9 +++
+ arch/arm/kernel/head.S                        |  6 ++
+ arch/arm/kernel/setup.c                       |  6 ++
+ arch/arm/mach-msm/Kconfig                     | 10 +++
+ arch/arm/mach-msm/Makefile                    |  1 +
+ arch/arm/mach-msm/board-passport-handoff.c    |  9 ++-
+ .../include/mach/passport-checkpoint.h        | 77 +++++++++++++++++++
+ arch/arm/mach-msm/passport-checkpoint.c       | 57 ++++++++++++++
+ init/main.c                                   | 12 +++
+ 9 files changed, 186 insertions(+), 1 deletion(-)
+ create mode 100644 arch/arm/mach-msm/include/mach/passport-checkpoint.h
+ create mode 100644 arch/arm/mach-msm/passport-checkpoint.c
+
+diff --git a/arch/arm/boot/compressed/head.S b/arch/arm/boot/compressed/head.S
+index aa87aa9..3d600d5 100644
+--- a/arch/arm/boot/compressed/head.S
++++ b/arch/arm/boot/compressed/head.S
+@@ -9,6 +9,9 @@
+  * published by the Free Software Foundation.
+  */
+ #include <linux/linkage.h>
++#ifdef CONFIG_BB2DROID_PASSPORT_CHECKPOINTS
++#include <mach/passport-checkpoint.h>
++#endif
+ 
+ 	.arch	armv7-a
+ /*
+@@ -152,6 +155,9 @@ not_angel:
+ 		mrs	r2, cpsr		@ turn off interrupts to
+ 		orr	r2, r2, #0xc0		@ prevent angel from running
+ 		msr	cpsr_c, r2
++#ifdef CONFIG_BB2DROID_PASSPORT_CHECKPOINTS
++		passport_checkpoint r0, r1, r2, r3	@ 1: the decompressor's start
++#endif
+ #else
+ 		teqp	pc, #0x0c000003		@ turn off interrupts
+ #endif
+@@ -459,6 +465,9 @@ not_relocated:	mov	r0, #0
+ 		bl	decompress_kernel
+ 		bl	cache_clean_flush
+ 		bl	cache_off
++#ifdef CONFIG_BB2DROID_PASSPORT_CHECKPOINTS
++		passport_checkpoint r0, r1, r2, r3	@ 2: before the kernel
++#endif
+ 		mov	r0, #0			@ must be zero
+ 		mov	r1, r7			@ restore architecture number
+ 		mov	r2, r8			@ restore atags pointer
+diff --git a/arch/arm/kernel/head.S b/arch/arm/kernel/head.S
+index f4ea736..ed7ed08 100644
+--- a/arch/arm/kernel/head.S
++++ b/arch/arm/kernel/head.S
+@@ -21,6 +21,9 @@
+ #include <asm/asm-offsets.h>
+ #include <asm/memory.h>
+ #include <asm/thread_info.h>
++#ifdef CONFIG_BB2DROID_PASSPORT_CHECKPOINTS
++#include <mach/passport-checkpoint.h>
++#endif
+ #include <asm/pgtable.h>
+ 
+ #ifdef CONFIG_DEBUG_LL
+@@ -93,6 +96,9 @@ ENTRY(stext)
+ 
+ 	setmode	PSR_F_BIT | PSR_I_BIT | SVC_MODE, r9 @ ensure svc mode
+ 						@ and irqs disabled
++#ifdef CONFIG_BB2DROID_PASSPORT_CHECKPOINTS
++	passport_checkpoint r3, r4, r5, r6	@ 3: the kernel's entry
++#endif
+ 	mrc	p15, 0, r9, c0, c0		@ get processor id
+ 	bl	__lookup_processor_type		@ r5=procinfo r9=cpuid
+ 	movs	r10, r5				@ invalid processor (r5=0)?
+diff --git a/arch/arm/kernel/setup.c b/arch/arm/kernel/setup.c
+index 8c16abc..f9f1268 100644
+--- a/arch/arm/kernel/setup.c
++++ b/arch/arm/kernel/setup.c
+@@ -50,6 +50,9 @@
+ #include <asm/mach/arch.h>
+ #include <asm/mach/irq.h>
+ #include <asm/mach/time.h>
++#ifdef CONFIG_BB2DROID_PASSPORT_CHECKPOINTS
++#include <mach/passport-checkpoint.h>
++#endif
+ #include <asm/system_info.h>
+ #include <asm/system_misc.h>
+ #include <asm/traps.h>
+@@ -995,6 +998,9 @@ void __init setup_arch(char **cmdline_p)
+ 	arm_memblock_init(&meminfo, mdesc);
+ 
+ 	paging_init(mdesc);
++#ifdef CONFIG_BB2DROID_PASSPORT_CHECKPOINTS
++	passport_checkpoint();	/* 4 */
++#endif
+ 	request_standard_resources(mdesc);
+ 
+ 	if (mdesc->restart)
+diff --git a/arch/arm/mach-msm/Kconfig b/arch/arm/mach-msm/Kconfig
+index beeca46..6d94bb0 100644
+--- a/arch/arm/mach-msm/Kconfig
++++ b/arch/arm/mach-msm/Kconfig
+@@ -717,6 +717,16 @@ config MACH_BB2DROID_PASSPORT
+ 	  msm8974-passport-handoff.dts. Nothing that talks to the RPM, the
+ 	  modem or TrustZone.
+ 
++config BB2DROID_PASSPORT_CHECKPOINTS
++	bool "Timing checkpoints for the first Passport kernels"
++	depends on MACH_BB2DROID_PASSPORT
++	help
++	  At seven points of the early start (two in the decompressor, the
++	  kernel's entry, four in start_kernel), pet the AP watchdog for
++	  10 s and go on, so that the time of the watchdog's reset says the
++	  last point reached: see mach/passport-checkpoint.h. Adds 70 s to
++	  every start. Only for finding where a start stops.
++
+ config MACH_HALIBUT
+ 	depends on ARCH_MSM7X01A
+ 	depends on MSM_STACKED_MEMORY
+diff --git a/arch/arm/mach-msm/Makefile b/arch/arm/mach-msm/Makefile
+index 067f058..4a8f6a7 100644
+--- a/arch/arm/mach-msm/Makefile
++++ b/arch/arm/mach-msm/Makefile
+@@ -276,6 +276,7 @@ obj-$(CONFIG_ARCH_APQ8084) += board-8084.o board-8084-gpiomux.o
+ obj-$(CONFIG_ARCH_APQ8084) += clock-8084.o
+ obj-$(CONFIG_ARCH_MSM8974) += board-8974.o board-8974-gpiomux.o
+ obj-$(CONFIG_MACH_BB2DROID_PASSPORT) += board-passport-handoff.o passport-handoff-wdog.o
++obj-$(CONFIG_BB2DROID_PASSPORT_CHECKPOINTS) += passport-checkpoint.o
+ obj-$(CONFIG_ARCH_MSM8974) += clock-krait-8974.o
+ obj-$(CONFIG_ARCH_MSM8974) += clock-local2.o clock-pll.o clock-8974.o clock-rpm.o clock-voter.o clock-mdss-8974.o
+ obj-$(CONFIG_ARCH_MSM8974) += gdsc.o
+diff --git a/arch/arm/mach-msm/board-passport-handoff.c b/arch/arm/mach-msm/board-passport-handoff.c
+index 0958f77..fc4c540 100644
+--- a/arch/arm/mach-msm/board-passport-handoff.c
++++ b/arch/arm/mach-msm/board-passport-handoff.c
+@@ -15,9 +15,16 @@
+ #include <asm/mach/arch.h>
+ #include <asm/hardware/gic.h>
+ #include <mach/board.h>
++#include <mach/passport-checkpoint.h>
+ 
+ #include "board-dt.h"
+ 
++static void __init passport_handoff_map_io(void)
++{
++	msm_map_8974_io();
++	passport_checkpoint_map_io();
++}
++
+ static void __init passport_handoff_init(void)
+ {
+ 	of_platform_populate(NULL, of_default_bus_match_table, NULL, NULL);
+@@ -29,7 +36,7 @@ static const char *passport_handoff_dt_match[] __initconst = {
+ };
+ 
+ DT_MACHINE_START(BB2DROID_PASSPORT, "BlackBerry Passport (bb2droid handoff)")
+-	.map_io = msm_map_8974_io,
++	.map_io = passport_handoff_map_io,
+ 	.init_irq = msm_dt_init_irq_nompm,
+ 	.handle_irq = gic_handle_irq,
+ 	.timer = &msm_dt_timer,
+diff --git a/arch/arm/mach-msm/include/mach/passport-checkpoint.h b/arch/arm/mach-msm/include/mach/passport-checkpoint.h
+new file mode 100644
+index 0000000..a17eab0
+--- /dev/null
++++ b/arch/arm/mach-msm/include/mach/passport-checkpoint.h
+@@ -0,0 +1,77 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Timing checkpoints for the kernel the bb2droid handoff starts on the
++ * BlackBerry Passport (CONFIG_BB2DROID_PASSPORT_CHECKPOINTS).
++ *
++ * The handoff leaves no console and no RAM that survives the reset, only the
++ * AP watchdog BB10 left running: it resets the phone 25 s after its last pet.
++ * At each checkpoint the kernel pets it every 2 s for 10 s, once more at the
++ * end, and goes on. If the kernel stops after checkpoint k and before
++ * checkpoint k + 1, the phone resets about 25 + 10 * k seconds after the
++ * handoff's entry:
++ *
++ *   1  the decompressor's start             35 s
++ *   2  the decompressor, before the kernel  45 s
++ *   3  the kernel's entry (stext)           55 s
++ *   4  setup_arch, after paging_init        65 s
++ *   5  start_kernel, after time_init        75 s
++ *   6  start_kernel, after calibrate_delay  85 s
++ *   7  kernel_init, before the initcalls    95 s
++ *
++ * Time comes from the MPM sleep counter (32768 Hz, only read). The pet
++ * register is the only address written. Checkpoints 1 to 3 run with the MMU
++ * off and use physical addresses; 4 to 7 use the static mapping the board
++ * adds (board-passport-handoff.c).
++ */
++#ifndef __MACH_PASSPORT_CHECKPOINT_H
++#define __MACH_PASSPORT_CHECKPOINT_H
++
++#define PASSPORT_CP_WDOG_PHYS	0xF9017000	/* AP watchdog; pet at +0x04 */
++#define PASSPORT_CP_MPM_PHYS	0xFC4A3000	/* MPM sleep counter at +0x00 */
++#define PASSPORT_CP_WDOG_VIRT	0xFA0E0000
++#define PASSPORT_CP_MPM_VIRT	0xFA0E1000
++#define PASSPORT_CP_TICKS	(10 * 32768)	/* how long a checkpoint pets */
++#define PASSPORT_CP_PERIOD	(2 * 32768)	/* between its pets */
++
++#ifdef __ASSEMBLY__
++/*
++ * One checkpoint with the MMU off. Uses only the four scratch registers
++ * given, and no literal pool: the addresses are built with movw and movt,
++ * and both counts are ARM immediates.
++ */
++	.macro	passport_checkpoint, rclk, rstart, rlast, rtmp
++	movw	\rclk, #(PASSPORT_CP_MPM_PHYS & 0xffff)
++	movt	\rclk, #(PASSPORT_CP_MPM_PHYS >> 16)
++	ldr	\rstart, [\rclk]
++1001:	movw	\rtmp, #((PASSPORT_CP_WDOG_PHYS + 4) & 0xffff)
++	movt	\rtmp, #((PASSPORT_CP_WDOG_PHYS + 4) >> 16)
++	mov	\rlast, #1
++	str	\rlast, [\rtmp]
++	dsb
++	ldr	\rlast, [\rclk]
++1002:	ldr	\rtmp, [\rclk]
++	sub	\rtmp, \rtmp, \rstart
++	cmp	\rtmp, #PASSPORT_CP_TICKS
++	bhs	1003f
++	ldr	\rtmp, [\rclk]
++	sub	\rtmp, \rtmp, \rlast
++	cmp	\rtmp, #PASSPORT_CP_PERIOD
++	blo	1002b
++	b	1001b
++1003:	movw	\rtmp, #((PASSPORT_CP_WDOG_PHYS + 4) & 0xffff)
++	movt	\rtmp, #((PASSPORT_CP_WDOG_PHYS + 4) >> 16)
++	mov	\rlast, #1
++	str	\rlast, [\rtmp]
++	dsb
++	.endm
++#else
++#ifdef CONFIG_BB2DROID_PASSPORT_CHECKPOINTS
++void passport_checkpoint(void);
++void passport_checkpoint_map_io(void);
++#else
++static inline void passport_checkpoint(void) { }
++static inline void passport_checkpoint_map_io(void) { }
++#endif
++#endif
++
++#endif
+diff --git a/arch/arm/mach-msm/passport-checkpoint.c b/arch/arm/mach-msm/passport-checkpoint.c
+new file mode 100644
+index 0000000..9fe235d
+--- /dev/null
++++ b/arch/arm/mach-msm/passport-checkpoint.c
+@@ -0,0 +1,57 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Timing checkpoints 4 to 7 of the Passport's handoff kernel, with the MMU
++ * on: see mach/passport-checkpoint.h. The AP watchdog's page and the MPM
++ * counter's page are mapped statically by passport_checkpoint_map_io(),
++ * which the board's map_io calls, so that a checkpoint works before ioremap
++ * does.
++ */
++
++#include <linux/bug.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <asm/mach/map.h>
++#include <mach/passport-checkpoint.h>
++
++static struct map_desc passport_checkpoint_io[] __initdata = {
++	{
++		.virtual = PASSPORT_CP_WDOG_VIRT,
++		.pfn = __phys_to_pfn(PASSPORT_CP_WDOG_PHYS),
++		.length = SZ_4K,
++		.type = MT_DEVICE,
++	},
++	{
++		.virtual = PASSPORT_CP_MPM_VIRT,
++		.pfn = __phys_to_pfn(PASSPORT_CP_MPM_PHYS),
++		.length = SZ_4K,
++		.type = MT_DEVICE,
++	},
++};
++
++void __init passport_checkpoint_map_io(void)
++{
++	iotable_init(passport_checkpoint_io, ARRAY_SIZE(passport_checkpoint_io));
++}
++
++static void pet(void __iomem *wdog)
++{
++	writel_relaxed(1, wdog + 4);
++	mb();
++}
++
++void __init passport_checkpoint(void)
++{
++	void __iomem *wdog = (void __iomem *)PASSPORT_CP_WDOG_VIRT;
++	void __iomem *clk = (void __iomem *)PASSPORT_CP_MPM_VIRT;
++	u32 start = readl_relaxed(clk), last = start;
++
++	pet(wdog);
++	while (readl_relaxed(clk) - start < PASSPORT_CP_TICKS) {
++		if (readl_relaxed(clk) - last >= PASSPORT_CP_PERIOD) {
++			last = readl_relaxed(clk);
++			pet(wdog);
++		}
++	}
++	pet(wdog);
++}
+diff --git a/init/main.c b/init/main.c
+index 5794693..2b22f59 100644
+--- a/init/main.c
++++ b/init/main.c
+@@ -72,6 +72,9 @@
+ #include <linux/sched_clock.h>
+ 
+ #include <asm/io.h>
++#ifdef CONFIG_BB2DROID_PASSPORT_CHECKPOINTS
++#include <mach/passport-checkpoint.h>
++#endif
+ #include <asm/bugs.h>
+ #include <asm/setup.h>
+ #include <asm/sections.h>
+@@ -555,6 +558,9 @@ asmlinkage void __init start_kernel(void)
+ 	softirq_init();
+ 	timekeeping_init();
+ 	time_init();
++#ifdef CONFIG_BB2DROID_PASSPORT_CHECKPOINTS
++	passport_checkpoint();	/* 5 */
++#endif
+ 	sched_clock_postinit();
+ 	profile_init();
+ 	call_function_init();
+@@ -603,6 +609,9 @@ asmlinkage void __init start_kernel(void)
+ 		late_time_init();
+ 	sched_clock_init();
+ 	calibrate_delay();
++#ifdef CONFIG_BB2DROID_PASSPORT_CHECKPOINTS
++	passport_checkpoint();	/* 6 */
++#endif
+ 	pidmap_init();
+ 	anon_vma_init();
+ #ifdef CONFIG_X86
+@@ -874,6 +883,9 @@ static int __init kernel_init(void * unused)
+ 	smp_init();
+ 	sched_init_smp();
+ 
++#ifdef CONFIG_BB2DROID_PASSPORT_CHECKPOINTS
++	passport_checkpoint();	/* 7 */
++#endif
+ 	do_basic_setup();
+ 
+ 	/* Open the /dev/console on the rootfs, this should never fail */
+-- 
+2.53.0
+

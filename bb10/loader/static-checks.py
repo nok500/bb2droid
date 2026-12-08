@@ -73,6 +73,11 @@ def main():
     global IMEM_HIGH
     dis_path, nm_path, work, name = sys.argv[1:5]
     IMEM_HIGH = IMEM_HIGHS[sys.argv[5] if len(sys.argv) > 5 else "msm8960"]
+    # A build for more than two cores has one more masked function, T0's side of the rally for N
+    # cores; a build for two has none of it.
+    cores = int(sys.argv[6]) if len(sys.argv) > 6 else 2
+    if cores > 2:
+        FUNCTIONS.append("rally_n")
     symbols, sizes = {}, {}
     for line in open(nm_path):
         parts = line.split()
@@ -81,6 +86,8 @@ def main():
             sizes[parts[3]] = int(parts[1], 16)
         elif len(parts) == 3:
             symbols[parts[2]] = int(parts[0], 16)
+    extra = sorted(s for s in symbols if s.startswith("crit_") and s.endswith("_real") and s[5:-5] in ("rally_n",)
+                   and s[5:-5] not in FUNCTIONS)
     insn = re.compile(r"^\s*([0-9a-f]+):\t([0-9a-f]+)\s*\t(\S+)(?:\t(.*))?$")
     rows, short = [], 0
     for line in open(dis_path):
@@ -100,6 +107,8 @@ def main():
         print(("PASS " if ok else "FAIL ") + label + ": " + text)
         if not ok:
             failures.append(label)
+    check("check: masked-functions", not extra, "masked functions for %d cores: %s; not expected: %s"
+         % (cores, " ".join(FUNCTIONS), " ".join(extra) or "none"))
 
     def need(symbol):
         if symbol not in symbols:

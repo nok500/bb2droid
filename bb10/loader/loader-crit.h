@@ -96,6 +96,12 @@
 #define A_PARK_SEEN 0x120    /* the stub's state word as T0 last read it */
 #define A_BACK_LEFT 0x124
 #define A_T1_BACK_SEEN 0x128 /* T1 state when T0's wait for T1_BACK ended */
+/* More than two cores (DEV_CPUS > 2): every other core has an argument block of its own, the same
+ * struct, and runs the T1 code on it unchanged. The blocks lie one behind the other (A_SIZE
+ * apart); T0 writes its commands into each block's A_T0_CMD and reads each block's A_T1_STATE. */
+#define A_SEC_BASE 0x12C     /* address of the first other core's block */
+#define A_SEC_COUNT 0x130    /* number of those blocks: 1 to 3 */
+#define A_SEC_FAILED 0x134   /* T0: index of the block whose core did not answer, or 0xFFFFFFFF */
 /* outputs, T1 (a line of their own: only CPU1 writes here, and only while its data cache is on) */
 #define A_T1_TTBR0_SEEN 0x140
 #define A_T1_TTBCR_SEEN 0x144
@@ -268,7 +274,8 @@ struct crit_args {
     uint32_t ow_param, words_va;
     uint32_t tramp3_entry, park_va, park_ret, park_iters, back_iters;
     uint32_t park_left, park_seen, back_left, t1_back_seen;
-    uint32_t pad6[5];
+    uint32_t sec_base, sec_count, sec_failed;
+    uint32_t pad6[2];
     uint32_t t1_ttbr0_seen, t1_ttbcr_seen, t1_probe_ident, t1_csselr_save, t1_sctlr_before, t1_sctlr_after,
         t1_ttbr0_after, t1_ttbcr_after, t1_crumb;
     uint32_t pad6b[7];
@@ -351,6 +358,9 @@ CRIT_AT(park_left, A_PARK_LEFT);
 CRIT_AT(park_seen, A_PARK_SEEN);
 CRIT_AT(back_left, A_BACK_LEFT);
 CRIT_AT(t1_back_seen, A_T1_BACK_SEEN);
+CRIT_AT(sec_base, A_SEC_BASE);
+CRIT_AT(sec_count, A_SEC_COUNT);
+CRIT_AT(sec_failed, A_SEC_FAILED);
 CRIT_AT(t1_ttbr0_seen, A_T1_TTBR0_SEEN);
 CRIT_AT(t1_ttbcr_seen, A_T1_TTBCR_SEEN);
 CRIT_AT(t1_probe_ident, A_T1_PROBE_IDENT);
@@ -377,6 +387,7 @@ CRIT_DECLARE(ttbr);
 CRIT_DECLARE(mmucycle);
 CRIT_DECLARE(handoff_t1);
 CRIT_DECLARE(handoff);
+CRIT_DECLARE(rally_n); /* only in a build for more than two cores */
 extern const unsigned char __crit_begin[], __crit_end[], __dry_begin[], __dry_end[];
 extern const unsigned char crit_tramp_real[], crit_tramp_end_real[];
 extern const unsigned char crit_tramp_dry[], crit_tramp_end_dry[];

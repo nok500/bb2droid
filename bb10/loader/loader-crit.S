@@ -22,6 +22,7 @@
  *   - the stack is used only by the first push and the last pop of each function
  *   - the dry copy has no cps/msr/mcr
  */
+#include "device-profile.h"
 #include "loader-crit.h"
 
     .syntax unified

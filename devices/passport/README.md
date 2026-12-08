@@ -79,7 +79,9 @@ repository: it describes one handset. Publish only the layout facts that hold fo
    at about 32 760 Hz against `clock_gettime`, and chooses it; `irqoff 0 10` masks interrupts and
    asynchronous aborts on CPU0, holds 10 ms on the MPM count (327 ticks, 9.98 ms; the loop count
    agrees) and returns. As on the Classic, `cpsid` leaves CPSR.F clear. CPU1's TTBR1 differs from
-   CPU0's (per-core kernel tables) and its VBAR reads 0: both matter for parking the other cores.
+   CPU0's (per-core kernel tables) and its VBAR reads 0. Neither matters for parking: the park
+   path sets TTBCR to 0, so TTBR1 is not used while a core is out of QNX and is never written,
+   and with SCTLR.V set on every core (high vectors) VBAR is not used.
 7. **The memory banks given to Linux** (`LINUX_BANKS`): decided, not measured. The first
    kernels get the high bank, `0x80000000`–`0xDFFFFFFF` (see "Decisions").
 

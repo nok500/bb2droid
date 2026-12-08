@@ -54,7 +54,7 @@ flags=(--target=armv7-none-linux-gnueabi -march=armv7-a -marm -mfloat-abi=soft
     -U__linux__ -U__linux -D__QNXNTO__ -D__ARM__ -D__LITTLEENDIAN__ -D_QNX_SOURCE -D_C99)
 "$ndk/clang" -x c "${flags[@]}" -std=gnu17 -O2 -Wall -Wextra -fPIE -fno-builtin -nostdlibinc \
     -isystem "$qnx/usr/include" -I "$profile" -c "$src/$name.c" -o "$work/$name.o"
-"$ndk/clang" -x assembler-with-cpp "${flags[@]}" -I "$src" -c "$src/loader-crit.S" -o "$work/loader-crit.o"
+"$ndk/clang" -x assembler-with-cpp "${flags[@]}" -I "$src" -I "$profile" -c "$src/loader-crit.S" -o "$work/loader-crit.o"
 "$root/bb10/common/build-start.sh" "$ndk" "$work"
 docker run --rm --network none --entrypoint /bin/sh -v "$work:/build" \
     -v "$qnx/armle-v7/lib:/sdk:ro" "$image" -euc "
@@ -99,7 +99,8 @@ python3 -I "$root/bb10/common/check-no-sdk-code.py" "$work/$name.map" /sdk "$qnx
 # The checks of static-checks.py read the bfd disassembly of the linked image: python3 does the address arithmetic.
 soc=msm8960
 grep -Eq '^#define DEV_SOC_MSM8974 1$' "$profile/device-profile.h" && soc=msm8974
-python3 -I "$src/static-checks.py" "$dis" "$work/$name.nm.txt" "$work" "$name" "$soc" | tee -a "$checks"
+cores=$(grep -E '^#define DEV_CPUS [0-9]+$' "$profile/device-profile.h" | awk '{print $3}')
+python3 -I "$src/static-checks.py" "$dis" "$work/$name.nm.txt" "$work" "$name" "$soc" "$cores" | tee -a "$checks"
 [[ ${PIPESTATUS[0]} == 0 ]] || { echo "static checks failed (see $checks)" >&2; exit 1; }
 
 # The device constants of the checks below, from the profile: the high half of the AP watchdog's

@@ -1255,12 +1255,209 @@ static int cmd_irqoff(unsigned cpu, uint32_t ms)
     return tio_end(bad ? 4 : 0, bad ? "IRQOFF-FAIL" : g_dry ? "IRQOFF-DRY-OK" : "IRQOFF-OK");
 }
 
+#if DEV_CPUS > 2
+/* ------------------------------------------------------------------ more than two cores */
+/* Every other core gets an argument block of its own, the same struct as g_args (A_SEC_BASE,
+ * A_SEC_COUNT). Its thread runs the T1 code on it unchanged, the code CPU1 runs on the Classic;
+ * T0's side for N cores writes each command into every block. */
+#define SEC_MAX (DEV_CPUS - 1)
+static struct crit_args g_sec[SEC_MAX] __attribute__((aligned(256)));
+static pthread_t g_sec_thread[SEC_MAX];
+static volatile int g_sec_errno[SEC_MAX];
+static uint32_t g_sec_count;
+
+static void *sec_main(void *arg)
+{
+    struct crit_args *s = arg;
+    int result = pin_and_priv(s->t1_expect_cpu);
+
+    if (result != 0) {
+        g_sec_errno[s - g_sec] = errno;
+        s->t1_state = result == -1 ? T1_CTLFAIL : result == -2 ? T1_NOSYS : T1_WRONGCPU;
+        return NULL;
+    }
+    touch(__crit_begin, __crit_end);
+    touch(__dry_begin, __dry_end);
+    touch(g_sec, g_sec + SEC_MAX);
+    (void)(g_t1_fn ? g_t1_fn : CRIT(rally_t1))(s);
+    return NULL;
+}
+
+static void sec_abort(uint32_t count)
+{
+    uint32_t i;
+
+    for (i = 0; i < count; i++)
+        g_sec[i].t0_cmd = CMD_ABORT;
+}
+
+/* One thread for each core but CPU0, pinned to it and waiting for GO in its own block. hold_iters
+ * and poll_iters of a must be set already. Returns 0 or the exit code; on failure every block
+ * holds ABORT and nothing was masked. */
+static int sec_start(struct crit_args *a)
+{
+    uint32_t waited, i, idle, ready;
+    uint64_t rel;
+    int error;
+
+    g_sec_count = _syspage_ptr->num_cpu - 1u;
+    if (_syspage_ptr->num_cpu < 2 || g_sec_count > SEC_MAX) {
+        out("LOADER num_cpu=%u: this build is for 2 to %u cores\n", (unsigned)_syspage_ptr->num_cpu,
+            (unsigned)DEV_CPUS);
+        return 3;
+    }
+    if ((uintptr_t)(uint32_t)(uintptr_t)g_sec != (uintptr_t)g_sec) { /* a host build above 4 GiB */
+        out("LOADER the blocks of the other cores lie above 4 GiB\n");
+        return 2;
+    }
+    /* T0 polls the blocks one after the other, each with the cap poll_iters */
+    rel = 4ull * ((uint64_t)a->hold_iters + (uint64_t)g_sec_count * a->poll_iters) + cap_for(200);
+    memset(g_sec, 0, sizeof(g_sec));
+    for (i = 0; i < g_sec_count; i++) {
+        g_sec[i].t0_cmd = CMD_IDLE;
+        g_sec[i].t1_state = T1_IDLE;
+        g_sec[i].t1_expect_cpu = i + 1;
+        g_sec[i].t1_go_iters = cap_for(T1_GO_MS);
+        g_sec[i].t1_rel_iters = rel > 0xFFFFFFF0ull ? 0xFFFFFFF0u : (uint32_t)rel;
+    }
+    a->sec_base = (uint32_t)(uintptr_t)g_sec;
+    a->sec_count = g_sec_count;
+    for (i = 0; i < g_sec_count; i++) {
+        error = pthread_create(&g_sec_thread[i], NULL, sec_main, &g_sec[i]);
+        if (error != 0) {
+            out("LOADER t%lu pthread_create failed error=%d\n", (unsigned long)i + 1, error);
+            sec_abort(i);
+            return 2;
+        }
+    }
+    for (waited = 0; waited < READY_WAIT_MS; waited += 5) {
+        for (i = 0, idle = 0; i < g_sec_count; i++)
+            idle += g_sec[i].t1_state == T1_IDLE;
+        if (idle == 0)
+            break;
+        sleep_ms(5);
+    }
+    for (i = 0, ready = 0; i < g_sec_count; i++)
+        ready += g_sec[i].t1_state == T1_READY;
+    if (ready != g_sec_count) {
+        sec_abort(g_sec_count);
+        for (i = 0; i < g_sec_count; i++)
+            if (g_sec[i].t1_state != T1_READY)
+                out("LOADER t%lu not READY after %lu ms: state=%s errno=%d. CPU%lu is offline or the thread "
+                    "could not reach it. Nothing was masked.\n",
+                    (unsigned long)i + 1, (unsigned long)waited, t1_name(g_sec[i].t1_state),
+                    (int)g_sec_errno[i], (unsigned long)i + 1);
+        return 3;
+    }
+    out("LOADER t1..t%lu READY after %lu ms go_iters=%lu rel_iters=%lu\n", (unsigned long)g_sec_count,
+        (unsigned long)waited, (unsigned long)g_sec[0].t1_go_iters, (unsigned long)g_sec[0].t1_rel_iters);
+    return 0;
+}
+
+/* Waits for the other cores' threads to finish and prints each one's trace. Returns the number
+ * of problems. */
+static int sec_finish(int t0_rc)
+{
+    uint32_t waited, state, i, busy = 0;
+    int bad = 0;
+
+#define SEC_BUSY(s) ((s) == T1_READY || (s) == T1_PARKED || (s) == T1_IDLE || (s) == T1_BACK)
+    for (waited = 0; waited < 4000; waited += 5) {
+        for (i = 0, busy = 0; i < g_sec_count; i++)
+            busy += SEC_BUSY(g_sec[i].t1_state);
+        if (busy == 0)
+            break;
+        sleep_ms(5);
+    }
+    for (i = 0; i < g_sec_count; i++) {
+        struct crit_args *s = &g_sec[i];
+
+        state = s->t1_state;
+        if (SEC_BUSY(state)) {
+            out("LOADER FAIL t%lu still %s after %lu ms (not joined)\n", (unsigned long)i + 1, t1_name(state),
+                (unsigned long)waited);
+            bad++;
+            continue;
+        }
+        (void)pthread_join(g_sec_thread[i], NULL);
+        out("LOADER t%lu state=%s result=%lu(%s) mpidr=0x%08lx cpsr before=0x%08lx masked=0x%08lx "
+            "after=0x%08lx go_left=%lu rel_left=%lu parked_exit=%s t0_saw=%s t0_poll_left=%lu\n",
+            (unsigned long)i + 1, t1_name(state), (unsigned long)s->t1_result, rc_name((int)s->t1_result),
+            (unsigned long)s->t1_mpidr, (unsigned long)s->t1_cpsr_before, (unsigned long)s->t1_cpsr_masked,
+            (unsigned long)s->t1_cpsr_after, (unsigned long)s->t1_go_left, (unsigned long)s->t1_rel_left,
+            wait_name(s->t1_exit_reason), t1_name(s->t1_seen), (unsigned long)s->poll_left);
+        if (t0_rc != CRIT_OK)
+            continue; /* T0 already failed; the trace is information */
+        if (state != T1_DONE) {
+            out("LOADER FAIL t%lu ended in %s\n", (unsigned long)i + 1, t1_name(state));
+            bad++;
+        }
+        if (s->t1_exit_reason != WAIT_CHANGED) {
+            out("LOADER FAIL t%lu left the park by its cap, not by RELEASE\n", (unsigned long)i + 1);
+            bad++;
+        }
+        if (!g_dry && !(s->t1_cpsr_masked & CPSR_I)) {
+            out("LOADER FAIL t%lu cpsid did not set CPSR.I\n", (unsigned long)i + 1);
+            bad++;
+        }
+        if (!g_dry && (s->t1_cpsr_after & CPSR_AIF_MODE) != (s->t1_cpsr_before & CPSR_AIF_MODE)) {
+            out("LOADER FAIL t%lu CPSR A/I/F/mode bits not restored\n", (unsigned long)i + 1);
+            bad++;
+        }
+    }
+#undef SEC_BUSY
+    return bad;
+}
+
+/* rally on every core: CPU0 masks, every other core masks in its own thread, all of them hold
+ * together for ms, then each unmasks. */
+static int cmd_rally_n(uint32_t ms)
+{
+    struct crit_args *a = &g_args;
+    struct stamp before, after;
+    uint32_t i, used = 0;
+    int rc, bad;
+
+    if ((rc = prepare(0)) != 0 || (rc = calibrate(0)) != 0)
+        return prep_end(rc);
+    memset(a, 0, sizeof(*a));
+    a->expect_cpu = 0;
+    fill_hold(a, ms);
+    a->poll_iters = cap_for(POLL_MS);
+    if ((rc = sec_start(a)) != 0)
+        return tio_end(rc, rc == 3 ? "CPU-UNAVAILABLE" : "PREPARE-FAILED");
+    out("LOADER ENTER rally variant=%s cores=%lu ms=%lu hold_iters=%lu hold_ticks=%lu poll_iters=%lu timer=%s "
+        "(no BACK line below = the section did not return)\n",
+        VARIANT, (unsigned long)g_sec_count + 1, (unsigned long)ms, (unsigned long)a->hold_iters,
+        (unsigned long)a->hold_ticks, (unsigned long)a->poll_iters, g_timer_name);
+    stamp(&before);
+    rc = CRIT(rally_n)(a);
+    stamp(&after); /* before any output: the log is O_SYNC */
+    out("LOADER BACK rally\n");
+    bad = report_mask(a, rc);
+    report_time(a, &before, &after, rc == CRIT_OK);
+    for (i = 0; i < g_sec_count && (a->sec_failed == 0xFFFFFFFFu || i <= a->sec_failed); i++)
+        used += a->poll_iters - g_sec[i].poll_left;
+    out("LOADER rally cores=%lu not_parked=%s%lu rally_us_by_iters=%lu\n", (unsigned long)g_sec_count + 1,
+        a->sec_failed == 0xFFFFFFFFu ? "none" : "cpu", a->sec_failed == 0xFFFFFFFFu ? 0ul : (unsigned long)a->sec_failed + 1,
+        (unsigned long)iters_us(used));
+    bad += sec_finish(rc);
+    alive();
+    if (rc != CRIT_OK)
+        return tio_end(3, rc == CRIT_E_NOPARK ? "RALLY-ABORTED-CORE-NOT-PARKED" : "REFUSED-WRONG-CORE");
+    return tio_end(bad ? 4 : 0, bad ? "RALLY-FAIL" : g_dry ? "RALLY-DRY-OK" : "RALLY-OK");
+}
+#endif
+
 static int cmd_rally(uint32_t ms)
 {
     struct crit_args *a = &g_args;
     struct stamp before, after;
     int rc, bad;
 
+#if DEV_CPUS > 2
+    return cmd_rally_n(ms);
+#endif
     if ((rc = prepare(0)) != 0 || (rc = calibrate(0)) != 0)
         return prep_end(rc);
     memset(a, 0, sizeof(*a));

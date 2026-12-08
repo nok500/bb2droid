@@ -304,6 +304,103 @@ L(rt0_out):
     pop     {r4-r11, pc}
     .size FN(rally_t0), . - FN(rally_t0)
 
+#if DEV_CPUS > 2
+/* Write CMD_* \cmd into A_T0_CMD of every other core's block, then dsb. Clobbers r0-r2. A count
+ * of 0 writes nothing. */
+    .macro SECCMD cmd
+    mov     r0, #\cmd
+    ldr     r1, [r4, #A_SEC_BASE]
+    ldr     r2, [r4, #A_SEC_COUNT]
+    cmp     r2, #0
+    beq     78f
+77: str     r0, [r1, #A_T0_CMD]
+    add     r1, r1, #A_SIZE
+    subs    r2, r2, #1
+    bne     77b
+78: dsb
+    .endm
+
+/* ------------------------------------------------------------------ rally, T0 for N cores */
+/* rally_t0 for a phone with more than two cores. Each other core runs rally_t1 on its own block
+ * (A_SEC_BASE, A_SEC_COUNT). GO goes to every block, then T0 waits, block by block and each with
+ * the cap A_POLL_ITERS, until that core leaves READY; anything but PARKED ends the rally with
+ * ABORT to every block (A_SEC_FAILED says which). Then the hold as in rally_t0, with every core
+ * masked, and RELEASE to every block. T0's A_T1_SEEN and A_POLL_LEFT hold the last block's
+ * values; every block gets its own. */
+    .global FN(rally_n)
+    .hidden FN(rally_n)
+    .type FN(rally_n), %function
+FN(rally_n):
+    push    {r4-r11, lr}
+    mov     r4, r0
+    mov     r11, #CRIT_OK
+    mvn     r0, #0
+    str     r0, [r4, #A_SEC_FAILED]
+    ldr     r8, [r4, #A_TIMER_VA]
+    mrs     r0, cpsr
+    str     r0, [r4, #A_CPSR_BEFORE]
+    P_CPSID
+    mrs     r0, cpsr
+    str     r0, [r4, #A_CPSR_MASKED]
+    CHECKCPU A_EXPECT_CPU, A_MPIDR, L(rn_wrong)
+    TSAMPLE r9, r8
+    str     r9, [r4, #A_T_START]
+    ldr     r6, [r4, #A_SEC_COUNT]
+    cmp     r6, #0
+    beq     L(rn_nopark)
+    SECCMD  CMD_GO
+    ldr     r5, [r4, #A_SEC_BASE]
+    mov     r6, #0                          @ block index
+L(rn_next):
+    add     r2, r5, #A_T1_STATE
+    ldr     r7, [r4, #A_POLL_ITERS]
+    mov     r10, #T1_READY
+    mov     r3, #0
+    WAITEQ  r2, r10, r7, r3, r3, r3
+    str     r7, [r5, #A_POLL_LEFT]
+    str     r7, [r4, #A_POLL_LEFT]
+    ldr     r0, [r5, #A_T1_STATE]
+    str     r0, [r5, #A_T1_SEEN]
+    str     r0, [r4, #A_T1_SEEN]
+    cmp     r0, #T1_PARKED
+    strne   r6, [r4, #A_SEC_FAILED]
+    bne     L(rn_nopark)
+    add     r5, r5, #A_SIZE
+    add     r6, r6, #1
+    ldr     r0, [r4, #A_SEC_COUNT]
+    cmp     r6, r0
+    blo     L(rn_next)
+    TSAMPLE r9, r8
+    str     r9, [r4, #A_T_RALLY]
+    ldr     r7, [r4, #A_HOLD_ITERS]
+    ldr     r2, [r4, #A_HOLD_TICKS]
+    add     r3, r4, #A_NEVER
+    mov     r10, #0
+    WAITEQ  r3, r10, r7, r8, r9, r2         @ every core masked
+    str     r1, [r4, #A_EXIT_REASON]
+    str     r7, [r4, #A_ITERS_LEFT]
+    str     r2, [r4, #A_TICKS_LEFT]
+    TSAMPLE r0, r8
+    str     r0, [r4, #A_T_END]
+    SECCMD  CMD_RELEASE
+    b       L(rn_out)
+L(rn_wrong):
+    mov     r11, #CRIT_E_WRONGCPU
+    b       L(rn_abort)
+L(rn_nopark):
+    mov     r11, #CRIT_E_NOPARK
+L(rn_abort):
+    SECCMD  CMD_ABORT
+L(rn_out):
+    mrs     r0, cpsr
+    str     r0, [r4, #A_CPSR_END]
+    UNMASK  A_CPSR_BEFORE
+    str     r0, [r4, #A_CPSR_AFTER]
+    mov     r0, r11
+    pop     {r4-r11, pc}
+    .size FN(rally_n), . - FN(rally_n)
+#endif
+
 /* ------------------------------------------------------------------ cache geometry */
 /* CCSIDR depends on CSSELR and nothing saves CSSELR across a context switch, so the
  * select-and-read pairs are done with interrupts masked (a few instructions). */
@@ -1307,3 +1404,6 @@ FN(park_end):
     .purgem CHECKCPU
     .purgem RALLY_GO
     .purgem SETWAY
+#if DEV_CPUS > 2
+    .purgem SECCMD
+#endif

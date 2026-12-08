@@ -10,6 +10,7 @@
 # - the clock is the MPM sleep counter (free-running, 32768 Hz, no enable or match register),
 #   picked by every command that measures time, and the masked waits run on it;
 # - the commands that return to QNX (info, irqoff, rally, cache, flush, ttbr, mmucycle) work;
+#   rally masks every core, each other core in a thread of its own on its own argument block;
 # - handoff is refused with more than two cores online (it parks only CPU1 so far), except
 #   --check, which masks nothing.
 # The shim's preserved memory and blob layout are the Classic's, so a whole --check run is not
@@ -25,7 +26,8 @@ bin=$work/handoff-loader-host
 grep -Eq '^#define DEV_SOC_MSM8974 1$' "$profile/device-profile.h" ||
     { echo "flow-msm8974: $profile is not an MSM8974 profile"; exit 1; }
 mkdir -p "$work"
-cc -std=gnu17 -O1 -g -Wall -Wextra -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast \
+# -no-pie: the argument blocks of the other cores are named by 32-bit addresses, as on the phone
+cc -std=gnu17 -O1 -g -no-pie -Wall -Wextra -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast \
     -DLOADER_HOSTTEST -include "$here/shim/shim.h" -I "$here/shim" -I "$profile" \
     -o "$bin" "$src/handoff-loader.c" "$here/shim/shim.c" || { echo "flow-msm8974: host build failed"; exit 1; }
 
@@ -68,8 +70,23 @@ t 0 IRQOFF-OK 'hold exit=timer' - -- irqoff 0 50
 t 0 IRQOFF-OK 'timer chosen=none' - BB2DROID_FAKE_TIMER=dead -- irqoff 0 10
 t 0 IRQOFF-OK 'hold exit=iteration-cap' - -- --notimer irqoff 0 10
 # the other commands that return to QNX
-t 0 RALLY-OK 't1 state=DONE.*masked=0x600001df' - -- rally 10
-t 0 RALLY-DRY-OK 't1_seen=PARKED' "$M" -- --dry rally 10
+# rally on every core: three threads, each on its own block, all masked together
+F=BB2DROID_FAKE_NCPU=4
+t 0 RALLY-OK 'ENTER rally variant=real cores=4' - $F -- rally 10
+for n in 1 2 3; do
+    t 0 RALLY-OK "t$n state=DONE result=0\\(ok\\) mpidr=0x8000000$n .*masked=0x600001df.*parked_exit=word-changed t0_saw=PARKED" - $F -- rally 10
+done
+t 0 RALLY-OK 'rally cores=4 not_parked=none' 'FAIL' $F -- rally 100
+t 0 RALLY-OK 'rally cores=2 not_parked=none' 't2 ' BB2DROID_FAKE_NCPU=2 -- rally 10
+t 0 RALLY-DRY-OK 't3 state=DONE.*t0_saw=PARKED' "$M" $F -- --dry rally 10
+# a core that does not come: CPU3 never reaches its core, or its thread runs on another (the C side
+# sees that before READY; a core that is READY but does not park is emu.py's case)
+t 3 CPU-UNAVAILABLE 't3 not READY after [0-9]+ ms: state=IDLE.*Nothing was masked' 'ENTER' $F BB2DROID_FAKE_OFFLINE_CPU=3 -- rally 10
+t 3 CPU-UNAVAILABLE 't3 not READY after [0-9]+ ms: state=WRONGCPU' 'ENTER' $F BB2DROID_FAKE_STUCK0_CPU=3 -- rally 10
+t 3 CPU-UNAVAILABLE 't2 not READY .*state=WRONGCPU' 'ENTER|t1 not READY' $F BB2DROID_FAKE_STUCK0_CPU=2 -- rally 10
+# T0 never releases: every other core leaves by its own cap
+t 4 RALLY-FAIL 't2 .*parked_exit=iteration-cap' - $F BB2DROID_FAKE_T0_NORELEASE=1 -- rally 10
+t 3 CPU-UNAVAILABLE 'num_cpu=5: this build is for 2 to 4 cores' 'ENTER' BB2DROID_FAKE_NCPU=5 -- rally 10
 t 0 CACHE-OK 'mpidr=0x80000001' - -- cache 1
 t 0 FLUSH-OK 'op=DCCISW' - -- flush 0
 t 0 TTBR-OK 'probe=0x51c0ffee' - -- ttbr 0

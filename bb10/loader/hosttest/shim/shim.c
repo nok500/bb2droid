@@ -510,10 +510,12 @@ int ThreadCtl(int command, void *data)
     if (command == _NTO_TCTL_RUNMASK) {
         uint32_t cpu = (uint32_t)__builtin_ctz((unsigned)(uintptr_t)data);
 
-        if (cpu == 1 && fake("BB2DROID_FAKE_CPU1_OFFLINE"))
+        const char *offline = fake("BB2DROID_FAKE_OFFLINE_CPU"), *stuck = fake("BB2DROID_FAKE_STUCK0_CPU");
+
+        if ((cpu == 1 && fake("BB2DROID_FAKE_CPU1_OFFLINE")) || (offline && strtoul(offline, NULL, 10) == cpu))
             for (;;)
                 pause();
-        if (!(cpu == 1 && fake("BB2DROID_FAKE_CPU1_STUCK0")))
+        if (!(cpu == 1 && fake("BB2DROID_FAKE_CPU1_STUCK0")) && !(stuck && strtoul(stuck, NULL, 10) == cpu))
             tl_cpu = cpu;
         return 0;
     }
@@ -981,6 +983,55 @@ static int m_rally_t0(struct crit_args *a, int dry)
     a->cpsr_after = unmask(a->cpsr_before);
     return rc;
 }
+
+#if DEV_CPUS > 2
+/* T0 of the rally for N cores, as loader-crit-body.inc has it: GO into every other core's block,
+ * then block by block a capped wait for PARKED; the hold; RELEASE (or ABORT) into every block. */
+static int m_rally_n(struct crit_args *a, int dry)
+{
+    struct crit_args *s = (struct crit_args *)(uintptr_t)a->sec_base;
+    uint32_t count = a->hold_iters, left = a->hold_ticks, start, poll, i;
+    int rc = CRIT_OK;
+
+    a->sec_failed = 0xFFFFFFFFu;
+    mask(a, dry, &a->cpsr_before, &a->cpsr_masked);
+    if (!on_core(a->expect_cpu, &a->mpidr)) {
+        rc = CRIT_E_WRONGCPU;
+    } else {
+        a->t_start = sample(a->timer_va);
+        if (a->sec_count == 0)
+            rc = CRIT_E_NOPARK;
+        for (i = 0; i < a->sec_count; i++)
+            s[i].t0_cmd = CMD_GO;
+        for (i = 0; rc == CRIT_OK && i < a->sec_count; i++) {
+            poll = a->poll_iters;
+            (void)waiteq(&s[i].t1_state, T1_READY, &poll, 0, 0, &no_ticks, 0);
+            s[i].poll_left = a->poll_left = poll;
+            s[i].t1_seen = a->t1_seen = s[i].t1_state;
+            if (s[i].t1_seen != T1_PARKED) {
+                a->sec_failed = i;
+                rc = CRIT_E_NOPARK;
+            }
+        }
+        if (rc == CRIT_OK) {
+            a->t_rally = start = sample(a->timer_va);
+            a->exit_reason = waiteq(&a->never, 0, &count, a->timer_va, start, &left, a->timer_period);
+            a->iters_left = count;
+            a->ticks_left = left;
+            a->t_end = sample(a->timer_va);
+            if (!fake("BB2DROID_FAKE_T0_NORELEASE"))
+                for (i = 0; i < a->sec_count; i++)
+                    s[i].t0_cmd = CMD_RELEASE;
+        }
+    }
+    if (rc != CRIT_OK)
+        for (i = 0; i < a->sec_count; i++)
+            s[i].t0_cmd = CMD_ABORT;
+    a->cpsr_end = tl_cpsr;
+    a->cpsr_after = unmask(a->cpsr_before);
+    return rc;
+}
+#endif
 
 static int m_cache(struct crit_args *a, int dry)
 {
@@ -1589,3 +1640,6 @@ MODEL(ttbr)
 MODEL(mmucycle)
 MODEL(handoff_t1)
 MODEL(handoff)
+#if DEV_CPUS > 2
+MODEL(rally_n)
+#endif

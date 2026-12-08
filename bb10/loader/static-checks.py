@@ -73,11 +73,11 @@ def main():
     global IMEM_HIGH
     dis_path, nm_path, work, name = sys.argv[1:5]
     IMEM_HIGH = IMEM_HIGHS[sys.argv[5] if len(sys.argv) > 5 else "msm8960"]
-    # A build for more than two cores has one more masked function, T0's side of the rally for N
-    # cores; a build for two has none of it.
+    # A build for more than two cores has two more masked functions, T0's side of the rally and of
+    # the handoff for N cores; a build for two has none of it.
     cores = int(sys.argv[6]) if len(sys.argv) > 6 else 2
     if cores > 2:
-        FUNCTIONS.append("rally_n")
+        FUNCTIONS.extend(["rally_n", "handoff_n"])
     symbols, sizes = {}, {}
     for line in open(nm_path):
         parts = line.split()
@@ -86,7 +86,7 @@ def main():
             sizes[parts[3]] = int(parts[1], 16)
         elif len(parts) == 3:
             symbols[parts[2]] = int(parts[0], 16)
-    extra = sorted(s for s in symbols if s.startswith("crit_") and s.endswith("_real") and s[5:-5] in ("rally_n",)
+    extra = sorted(s for s in symbols if s.startswith("crit_") and s.endswith("_real") and s[5:-5] in ("rally_n", "handoff_n")
                    and s[5:-5] not in FUNCTIONS)
     insn = re.compile(r"^\s*([0-9a-f]+):\t([0-9a-f]+)\s*\t(\S+)(?:\t(.*))?$")
     rows, short = [], 0
@@ -187,6 +187,8 @@ def main():
     bx = sorted((function_of(row[0]), row[3].strip()) for row in crit if "bx" in kinds_of(row))
     want = [("handoff", "r1"), ("handoff_t1", "r1"), ("mmucycle", "r1"), ("park", "r0"), ("tramp", "lr"),
             ("tramp2", "lr"), ("tramp2", "r2"), ("tramp3", "lr"), ("tramp3", "r7")]
+    if cores > 2:
+        want = sorted(want + [("handoff_n", "r1")])
     check("check: masked-code-bx", bx == want, "bx in the masked code: %s (expected: r1 into a trampoline from mmucycle, "
          "handoff and handoff_t1, lr out of each trampoline, r2 from trampoline 2 to the payload, r7 from "
          "trampoline 3 to the park stub, r0 from the stub to the release address)"
@@ -237,10 +239,11 @@ def main():
          "trace page, %d wfe, %d privileged writes (expected: ICIALLU and BPIALL before the branch), ends "
          "with bx r0" % (park_end - park, len(pk_mem), len(pk_other), len(pk_wfe), len(pk_writes)))
     sev = [row for row in crit if row[1] == 0xE320F004]
-    check("check: sev-wfe", len(sev) == 2 and all(function_of(row[0]) == "handoff" for row in sev) and
-         len([row for row in crit if row[1] == 0xE320F002]) == 1,
-         "sev in the masked code: %d (expected: two, in handoff: the release and the back-out); wfe only "
-         "in the park stub" % len(sev))
+    sev_in = sorted(function_of(row[0]) for row in sev)
+    sev_want = ["handoff", "handoff"] + (["handoff_n", "handoff_n"] if cores > 2 else [])
+    check("check: sev-wfe", sev_in == sev_want and len([row for row in crit if row[1] == 0xE320F002]) == 1,
+         "sev in the masked code: %s (expected: two in handoff, the release and the back-out, and the same "
+         "two in handoff_n of a build for more than two cores); wfe only in the park stub" % " ".join(sev_in))
     # The park that never ends: one branch-to-self in the masked code, in handoff_t1.
     forever = [row for row in crit if row[1] == SELF_BRANCH]
     check("check: park-loop", len(forever) == 1 and function_of(forever[0][0]) == "handoff_t1",

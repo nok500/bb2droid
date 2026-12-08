@@ -1189,6 +1189,278 @@ L(ow_out):
     pop     {r4-r11, pc}
     .size FN(handoff), . - FN(handoff)
 
+#if DEV_CPUS > 2
+/* GO into every other core's block, then, block by block with the cap A_POLL_ITERS each, wait
+ * until that core leaves READY. Anything but PARKED (or a count of 0) records the block's index
+ * in A_SEC_FAILED and branches to `fail`. Each block gets what T0 saw (A_T1_SEEN, A_POLL_LEFT),
+ * and so does the main block, for the last block looked at. Clobbers r0-r3, r5-r7, r10. */
+    .macro SECGO fail
+    ldr     r6, [r4, #A_SEC_COUNT]
+    cmp     r6, #0
+    beq     \fail
+    SECCMD  CMD_GO
+    ldr     r5, [r4, #A_SEC_BASE]
+    mov     r6, #0
+81: add     r2, r5, #A_T1_STATE
+    ldr     r7, [r4, #A_POLL_ITERS]
+    mov     r10, #T1_READY
+    mov     r3, #0
+    WAITEQ  r2, r10, r7, r3, r3, r3
+    str     r7, [r5, #A_POLL_LEFT]
+    str     r7, [r4, #A_POLL_LEFT]
+    ldr     r0, [r5, #A_T1_STATE]
+    str     r0, [r5, #A_T1_SEEN]
+    str     r0, [r4, #A_T1_SEEN]
+    cmp     r0, #T1_PARKED
+    strne   r6, [r4, #A_SEC_FAILED]
+    bne     \fail
+    add     r5, r5, #A_SIZE
+    add     r6, r6, #1
+    ldr     r0, [r4, #A_SEC_COUNT]
+    cmp     r6, r0
+    blo     81b
+    .endm
+
+/* Put trampoline 3's return address (A_PARK_RET) into the release word of every other core's
+ * stub (each block's A_PARK_VA: its slot in the park page, uncached), then `sev`. A core that is
+ * late still finds its way back. Clobbers r0, r3, r5, r6. */
+    .macro SECRELEASE
+    ldr     r0, [r4, #A_PARK_RET]
+    ldr     r5, [r4, #A_SEC_BASE]
+    ldr     r6, [r4, #A_SEC_COUNT]
+    cmp     r6, #0
+    beq     83f
+82: ldr     r3, [r5, #A_PARK_VA]
+    str     r0, [r3, #OWK_RELEASE]
+    add     r5, r5, #A_SIZE
+    subs    r6, r6, #1
+    bne     82b
+83: dsb
+    sev
+    .endm
+
+/* ------------------------------------------------------------------ handoff, T0 for N cores */
+/* handoff for a phone with more than two cores. Each other core runs handoff_t1, unchanged, on
+ * its own block (A_SEC_BASE, A_SEC_COUNT); each block names that core's slot in the park page
+ * (A_PARK_VA) and its own trampoline parameter block (A_OW_PARAM), so that trampoline 3 sends it
+ * to its own copy of the stub. The steps are handoff's: GO to every block and a capped wait for
+ * each core to park; the table switch and the identity read; CMD_PARK to every block and a capped
+ * wait, block by block, for the marker in each slot (none: release every slot, back out with
+ * CRIT_E_NOSTUB); CMD_COMMIT to every block when the parameter block holds OWP_GO_MAGIC, and
+ * trampoline 2. Back from it (a rehearsal): release every slot, a capped wait for T1_BACK in each
+ * block (CRIT_E_NOBACK otherwise), RELEASE to every block. Every failure writes ABORT to every
+ * block. A_SEC_FAILED names the block whose core did not answer. */
+    .global FN(handoff_n)
+    .hidden FN(handoff_n)
+    .type FN(handoff_n), %function
+FN(handoff_n):
+    push    {r4-r11, lr}
+    mov     r4, r0
+    mov     r11, #CRIT_OK
+    mov     r8, #0
+    mvn     r0, #0
+    str     r0, [r4, #A_SEC_FAILED]
+    ldr     r9, [r4, #A_TIMER_VA]
+    mrs     r0, cpsr
+    str     r0, [r4, #A_CPSR_BEFORE]
+    P_CPSID
+    mrs     r0, cpsr
+    str     r0, [r4, #A_CPSR_MASKED]
+    orr     r8, r8, #CR_MASKED
+    CHECKCPU A_EXPECT_CPU, A_MPIDR, L(hn_wrong)
+    mrc     p15, 0, r0, c2, c0, 0           @ TTBR0
+    str     r0, [r4, #A_TTBR0_SEEN]
+    ldr     r1, [r4, #A_EXP_TTBR0]
+    cmp     r0, r1
+    movne   r11, #CRIT_E_TTBR0
+    bne     L(hn_abort)
+    mrc     p15, 0, r0, c2, c0, 2           @ TTBCR
+    str     r0, [r4, #A_TTBCR_SEEN]
+    ldr     r1, [r4, #A_EXP_TTBCR]
+    cmp     r0, r1
+    movne   r11, #CRIT_E_TTBCR
+    bne     L(hn_abort)
+    orr     r8, r8, #CR_CHECKED
+    ldr     r2, [r4, #A_WORDS_VA]
+    OWTRACE r2, OWS_MASKED
+    TSAMPLE r0, r9
+    str     r0, [r4, #A_T_START]
+    SECGO   L(hn_nopark)
+    ldr     r2, [r4, #A_WORDS_VA]
+    orr     r8, r8, #CR_RALLIED
+    OWTRACE r2, OWS_PARKED
+    TSAMPLE r0, r9
+    str     r0, [r4, #A_T_RALLY]
+    str     r8, [r4, #A_CRUMB]
+    CLEANRANGE                              @ table, trampoline page (code and parameter blocks)
+    mov     r0, #0
+    P_MCR(p15, 0, r0, c7, c5, 0)            @ ICIALLU
+    P_MCR(p15, 0, r0, c7, c5, 6)            @ BPIALL
+    dsb
+    isb
+    orr     r8, r8, #CR_TRAMP_PREP
+    ldr     r0, [r4, #A_NEW_TTBR0]
+    P_MCR(p15, 0, r0, c2, c0, 0)            @ TTBR0 <- full table (TTBCR.N still 1)
+    isb
+    orr     r8, r8, #CR_TTBR0_SW
+    mov     r0, #0
+    P_MCR(p15, 0, r0, c2, c0, 2)            @ TTBCR <- 0
+    isb
+    orr     r8, r8, #CR_TTBCR_SW
+    P_MCR(p15, 0, r0, c8, c7, 0)            @ TLBIALL
+    P_MCR(p15, 0, r0, c7, c5, 6)            @ BPIALL
+    dsb
+    isb
+    orr     r8, r8, #CR_TLB1
+    str     r8, [r4, #A_CRUMB]
+    mrc     p15, 0, r0, c2, c0, 0
+    str     r0, [r4, #A_TTBR0_INSIDE]
+    mrc     p15, 0, r0, c2, c0, 2
+    str     r0, [r4, #A_TTBCR_INSIDE]
+    ldr     r0, [r4, #A_PROBE]
+    str     r0, [r4, #A_PROBE_GOT]
+    orr     r8, r8, #CR_PROBE
+    ldr     r1, [r4, #A_TRAMP_ENTRY]
+    ldr     r0, [r1]                        @ data read through the identity section
+    str     r0, [r4, #A_PROBE_IDENT]
+    orr     r8, r8, #CR_IDENT_READ
+    str     r8, [r4, #A_CRUMB]
+    OWTRACE r2, OWS_TABLE
+    SECCMD  CMD_PARK                        @ every other core: full table, trampoline 3, its stub
+    movw    r10, #(OWK_PARKED & 0xFFFF)
+    movt    r10, #(OWK_PARKED >> 16)
+    ldr     r5, [r4, #A_SEC_BASE]
+    mov     r6, #0
+L(hn_stubnext):
+    ldr     r3, [r5, #A_PARK_VA]            @ this core's slot, uncached
+    ldr     r7, [r4, #A_PARK_ITERS]
+    cmp     r7, #0
+    moveq   r7, #1
+L(hn_stubwait):
+    ldr     r0, [r3, #OWK_STATE]            @ uncached: what the stub stored is what is read
+    cmp     r0, r10
+    beq     L(hn_stubseen)
+    subs    r7, r7, #1
+    bne     L(hn_stubwait)
+L(hn_stubseen):
+    str     r7, [r5, #A_PARK_LEFT]
+    str     r7, [r4, #A_PARK_LEFT]
+    ldr     r0, [r3, #OWK_STATE]
+    str     r0, [r5, #A_PARK_SEEN]
+    str     r0, [r4, #A_PARK_SEEN]
+    cmp     r0, r10
+    strne   r6, [r4, #A_SEC_FAILED]
+    bne     L(hn_nostub)
+    add     r5, r5, #A_SIZE
+    add     r6, r6, #1
+    ldr     r0, [r4, #A_SEC_COUNT]
+    cmp     r6, r0
+    blo     L(hn_stubnext)
+    orr     r8, r8, #CR_T1_STUB
+    str     r8, [r4, #A_CRUMB]
+    ldr     r2, [r4, #A_WORDS_VA]
+    OWTRACE r2, OWS_T1_SEEN
+    ldr     r12, [r4, #A_OW_PARAM]
+    ldr     r0, [r12, #OWP_GO]              @ the trampoline decides on the same word
+    movw    r3, #(OWP_GO_MAGIC & 0xFFFF)
+    movt    r3, #(OWP_GO_MAGIC >> 16)
+    cmp     r0, r3
+    bne     L(hn_enter)
+    SECCMD  CMD_COMMIT                      @ point of no return
+    orr     r8, r8, #CR_COMMIT
+    str     r8, [r4, #A_CRUMB]
+    ldr     r2, [r4, #A_WORDS_VA]
+    OWTRACE r2, OWS_COMMIT
+L(hn_enter):
+    ldr     r1, [r4, #A_TRAMP_ENTRY]
+    adr     lr, L(hn_back)
+    bx      r1                              @ trampoline 2: r4, r8, r12, lr in; r4, r8, lr kept
+L(hn_back):                                 @ rehearsal only
+    orr     r8, r8, #CR_BACK
+    mov     r11, #CRIT_OK
+L(hn_restore):
+    ldr     r9, [r4, #A_TIMER_VA]
+    ldr     r0, [r4, #A_TTBCR_SEEN]
+    P_MCR(p15, 0, r0, c2, c0, 2)            @ TTBCR <- original
+    isb
+    orr     r8, r8, #CR_TTBCR_RS
+    ldr     r0, [r4, #A_TTBR0_SEEN]
+    P_MCR(p15, 0, r0, c2, c0, 0)            @ TTBR0 <- original
+    isb
+    orr     r8, r8, #CR_TTBR0_RS
+    mov     r0, #0
+    P_MCR(p15, 0, r0, c8, c7, 0)
+    P_MCR(p15, 0, r0, c7, c5, 6)
+    dsb
+    isb
+    orr     r8, r8, #CR_TLB2
+    mrc     p15, 0, r0, c2, c0, 0
+    str     r0, [r4, #A_TTBR0_AFTER]
+    mrc     p15, 0, r0, c2, c0, 2
+    str     r0, [r4, #A_TTBCR_AFTER]
+    mrc     p15, 0, r0, c1, c0, 0
+    str     r0, [r4, #A_SCTLR_AFTER]
+    TSAMPLE r0, r9
+    str     r0, [r4, #A_T_END]
+    cmp     r11, #CRIT_OK
+    bne     L(hn_abort)                     @ CRIT_E_NOSTUB: every release word is already written
+    SECRELEASE                              @ bring every other core back from its stub
+    ldr     r5, [r4, #A_SEC_BASE]
+    mov     r6, #0
+L(hn_backnext):
+    add     r2, r5, #A_T1_STATE
+    ldr     r7, [r4, #A_BACK_ITERS]
+    cmp     r7, #0
+    moveq   r7, #1
+L(hn_backwait):
+    ldr     r0, [r2]
+    cmp     r0, #T1_BACK
+    beq     L(hn_backseen)
+    subs    r7, r7, #1
+    bne     L(hn_backwait)
+L(hn_backseen):
+    str     r7, [r5, #A_BACK_LEFT]
+    str     r7, [r4, #A_BACK_LEFT]
+    ldr     r0, [r2]
+    str     r0, [r5, #A_T1_BACK_SEEN]
+    str     r0, [r4, #A_T1_BACK_SEEN]
+    cmp     r0, #T1_BACK
+    strne   r6, [r4, #A_SEC_FAILED]
+    movne   r11, #CRIT_E_NOBACK
+    bne     L(hn_abort)
+    add     r5, r5, #A_SIZE
+    add     r6, r6, #1
+    ldr     r0, [r4, #A_SEC_COUNT]
+    cmp     r6, r0
+    blo     L(hn_backnext)
+    orr     r8, r8, #CR_T1_BACK
+    SECCMD  CMD_RELEASE
+    orr     r8, r8, #CR_RELEASED
+    b       L(hn_out)
+L(hn_nostub):
+    mov     r11, #CRIT_E_NOSTUB
+    SECRELEASE                              @ a late core finds its way back
+    b       L(hn_restore)
+L(hn_wrong):
+    mov     r11, #CRIT_E_WRONGCPU
+    b       L(hn_abort)
+L(hn_nopark):
+    mov     r11, #CRIT_E_NOPARK
+L(hn_abort):
+    SECCMD  CMD_ABORT
+L(hn_out):
+    str     r8, [r4, #A_CRUMB]
+    mrs     r0, cpsr
+    str     r0, [r4, #A_CPSR_END]
+    UNMASK  A_CPSR_BEFORE
+    str     r0, [r4, #A_CPSR_AFTER]
+    orr     r8, r8, #CR_UNMASKED
+    str     r8, [r4, #A_CRUMB]
+    mov     r0, r11
+    pop     {r4-r11, pc}
+    .size FN(handoff_n), . - FN(handoff_n)
+#endif
+
 /* ------------------------------------------------------------------ trampoline 2 (handoff) */
 /* Copied to the identity page and entered with `bx` from handoff. Position independent.
  * In:  r4 = argument block (used only while the data cache is on), r8 = breadcrumbs,
@@ -1406,4 +1678,6 @@ FN(park_end):
     .purgem SETWAY
 #if DEV_CPUS > 2
     .purgem SECCMD
+    .purgem SECGO
+    .purgem SECRELEASE
 #endif

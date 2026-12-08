@@ -190,6 +190,11 @@ is frequency-scaled: both stay on the clock and rail BB10 left.
 The address of the park page changes with the reservation, so it is appended to the kernel
 command line (`q20_park=`) when the boot bundle is made.
 
+On a phone with more cores (the Passport has four) every other core is parked the same way, each
+in a slot of its own in the park page with its own copy of the stub and its own release word;
+CPU0 leaves QNX only when every slot shows its marker. What the kernel does with more than one
+parked core is not decided yet.
+
 ## Preserved memory
 
 BB10 keeps a 14 MiB region of RAM whose contents survive a warm reset; a stock daemon hands out

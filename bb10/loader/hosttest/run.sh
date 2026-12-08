@@ -22,11 +22,13 @@
 # 5. bundle-test.sh — make-boot-bundle.sh with made-up kernel builds and the real boot
 #                   configurations: the defaults, an explicit choice, and the refusal of a command
 #                   line whose switches the kernel has no code for.
-# 6. check-msm8974.c, flow-msm8974.sh and emu-rally-n.py — the same checks and commands with the
-#                   Passport's profile (MSM8974): the watchdog page and the MPM clock, the profile's
-#                   memory layout, TrustZone pets refused without SCM windows, the rally on four
-#                   cores (natively against the shim, and the real rally_n of the Passport's image
-#                   under Unicorn), handoff refused with more than two cores. Needs
+# 6. check-msm8974.c, flow-msm8974.sh, emu-rally-n.py and emu-handoff-n.py — the same checks
+#                   and commands with the Passport's profile (MSM8974): the watchdog page and the
+#                   MPM clock, the profile's memory layout, TrustZone pets refused without SCM
+#                   windows, the rally and the handoff rehearsal on four cores, each other core
+#                   parked in its own slot of the park page (natively against the shim, and the real
+#                   rally_n and handoff_n of the Passport's image under Unicorn), a real run refused
+#                   with more than two cores. Needs
 #                   bb10/payload/out/passport/payload.bin and out/passport/handoff-loader
 #                   (DEVICE=passport build.sh).
 # Steps 2 and 3 need a Python with the Unicorn package (tested with 2.1.4), for example
@@ -74,13 +76,14 @@ log=$work/hosttest-output.txt
     DEVICE=${DEVICE:-classic} "$here/flow.sh"
     echo "### 5. bundle-test.sh (make-boot-bundle.sh with made-up kernels)"
     BB2DROID_LOADER_WORK=$work "$here/bundle-test.sh"
-    echo "### 6. MSM8974 (the Passport): check-msm8974.c, flow-msm8974.sh, emu-rally-n.py"
+    echo "### 6. MSM8974 (the Passport): check-msm8974.c, flow-msm8974.sh, emu-rally-n.py, emu-handoff-n.py"
     DEVICE=passport python3 -I "$payload/make-payload.py" build --preset hold --pmem-base 0xd15000 --ring-pa 0x9000 \
         --run-id 0x12030001 -o "$work/p-hold.blob" > "$work/p-hold.build.txt"
     cc -std=c11 -O1 -Wall -Wextra -Werror -I "$root/devices/passport/bb10" -o "$work/check-msm8974" "$here/check-msm8974.c"
     "$work/check-msm8974" "$work/p-hold.blob"
     DEVICE=passport "$here/flow-msm8974.sh"
     "$python" -I "$here/emu-rally-n.py" "$src/out/passport/handoff-loader" "$src/loader-crit.h" "${1:-150}"
+    "$python" -I "$here/emu-handoff-n.py" "$src/out/passport/handoff-loader" "$src/loader-crit.h" "$work/tabletest" 20
     echo "### all host tests passed"
 } 2>&1 | tee "$log"
 exit "${PIPESTATUS[0]}"

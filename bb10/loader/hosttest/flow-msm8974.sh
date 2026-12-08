@@ -11,10 +11,13 @@
 #   picked by every command that measures time, and the masked waits run on it;
 # - the commands that return to QNX (info, irqoff, rally, cache, flush, ttbr, mmucycle) work;
 #   rally masks every core, each other core in a thread of its own on its own argument block;
-# - handoff is refused with more than two cores online (it parks only CPU1 so far), except
-#   --check, which masks nothing.
-# The shim's preserved memory and blob layout are the Classic's, so a whole --check run is not
-# covered here; check-msm8974.c covers the header and mapping checks with a Passport blob.
+# - handoff parks every other core, each in its own slot of the park page, and the rehearsal
+#   (--dry) brings them all back; a real run is refused with more than two cores online, and runs
+#   on two (CPU1 alone, through the same code). A core that does not reach its stub or does not
+#   come back is named.
+# The shim reserves the trace object and the park page first in the profile's free tail
+# (0xd15000, 0xd95000), as `pmem-object reserve` does on the phone; check-msm8974.c covers the
+# header and mapping checks with a Passport blob in more detail.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 src=$(cd "$here/.." && pwd)
@@ -91,11 +94,48 @@ t 0 CACHE-OK 'mpidr=0x80000001' - -- cache 1
 t 0 FLUSH-OK 'op=DCCISW' - -- flush 0
 t 0 TTBR-OK 'probe=0x51c0ffee' - -- ttbr 0
 t 0 MMUCYCLE-OK 'crumb=0xfffff' - -- mmucycle --stage 5
-# handoff: refused with four cores online, before anything is read or mapped; --check is not
-H="handoff --blob $work/no-such.blob --pmem-base d15000 --park-base d95000"
-t 3 REFUSED-CORES 'num_cpu=4: the loader parks only CPU1 so far' 'map-rw|ENTER' BB2DROID_FAKE_NCPU=4 -- $H
-t 3 REFUSED-CORES 'num_cpu=4' 'map-rw|ENTER' BB2DROID_FAKE_NCPU=4 -- --dry $H
-t 2 BLOB-READ-FAILED - 'REFUSED-CORES|ENTER' BB2DROID_FAKE_NCPU=4 -- $H --check
+# handoff with four cores: --check and the rehearsal run, a real run is refused before anything is
+# read or mapped
+template=$root/bb10/payload/out/$device/payload.bin
+[[ -f $template ]] || { echo "flow-msm8974: missing $template: run DEVICE=$device bb10/payload/build.sh first"; exit 1; }
+B=$work/flow-hold.blob
+DEVICE=$device python3 -I "$root/bb10/payload/make-payload.py" build --preset hold --pmem-base 0xd15000 \
+    --template "$template" -o "$B" > "$work/flow-hold.build.txt" 2>&1 ||
+    { echo "flow-msm8974: make-payload.py could not build the test blob"; exit 1; }
+H="handoff --blob $B --pmem-base d15000 --park-base d95000"
+t 3 REFUSED-REAL-RUN 'num_cpu=4: a real run is not allowed on this phone yet' 'map-rw|ENTER|blob (pa|mem_size)' $F -- $H
+t 2 BLOB-READ-FAILED - 'REFUSED|ENTER' $F -- handoff --blob "$work/no-such.blob" --pmem-base d15000 --park-base d95000 --check
+t 0 HANDOFF-CHECK-OK 'preservedmem object bb2droid_trace pa=0x00d15000 size=0x80000' 'ENTER|REFUSED' $F -- --check $H
+t 0 HANDOFF-DRY-OK 'park page: the slots of cpu2..cpu3 from \+0x800 written, read back wrong_words=0$' - $F -- --dry $H
+t 0 HANDOFF-DRY-OK 'BACK handoff rehearsal rc=0\(ok\)' 'FAIL|did not answer|did not come back' $F -- --dry $H
+t 0 HANDOFF-DRY-OK "$M" - $F -- --dry $H
+t 0 HANDOFF-DRY-OK 'cpu1 stub: t0 saw state=0x4b500001\(PARKED\) .*park page now state=0x4b500002\(RELEASED\) looks=1 .*mpidr=0x80000001; t0 saw t1=BACK' - $F -- --dry $H
+for n in 2 3; do
+    slot=$([[ $n == 2 ]] && echo 800 || echo c00)
+    t 0 HANDOFF-DRY-OK "cpu$n stub: t0 saw state=0x4b500001\\(PARKED\\); slot \\+0x$slot now state=0x4b500002\\(RELEASED\\) looks=1 taken=0x909084f0 sctlr_in_stub=0x10c57878 mpidr=0x8000000$n; t0 saw t1=BACK after the release; crumb=0x1f$" - $F -- --dry $H
+    t 0 HANDOFF-DRY-OK "t$n state=DONE result=0\\(ok\\) mpidr=0x8000000$n .*parked_exit=word-changed t0_saw=PARKED" - $F -- --dry $H
+done
+t 0 HANDOFF-DRY-OK 'cpu1 stub looks=[0-9]+ in mode=poll' 'FAIL' $F -- --dry $H --park poll
+t 0 HANDOFF-DRY-OK 'BACK handoff rehearsal rc=0' 'slots of cpu2|cpu2 stub' BB2DROID_FAKE_NCPU=2 -- --dry $H
+# a core that does not reach its stub, or does not come back, is named
+t 3 HANDOFF-ABORTED-CPU1-NOT-IN-STUB 'the core that did not answer: cpu3$' 'did not come back' $F BB2DROID_FAKE_T1_NOSTUB=3 -- --dry $H
+t 3 HANDOFF-ABORTED-CPU1-NOT-IN-STUB 't3 state=DONE result=0\(ok\)' - $F BB2DROID_FAKE_T1_NOSTUB=3 -- --dry $H
+t 4 HANDOFF-CPU1-LOST 'the core that did not answer: cpu2$' - $F BB2DROID_FAKE_T1_NOBACK=2 -- --dry $H
+t 4 HANDOFF-CPU1-LOST 'cpu2 did not come back \(state PARKED\)' 'cpu[13] did not' $F BB2DROID_FAKE_T1_NOBACK=2 -- --dry $H
+t 4 HANDOFF-CPU1-LOST 'cpu3 did not come back \(state PARKED\)' - $F BB2DROID_FAKE_T1_NOSTUB=3 BB2DROID_FAKE_T1_NOBACK=3 -- --dry $H
+t 3 CPU-UNAVAILABLE 't3 not READY' 'ENTER' $F BB2DROID_FAKE_OFFLINE_CPU=3 -- --dry $H
+# with two cores online a real run goes through the same code with CPU1 alone, and "jumps"
+env BB2DROID_FAKE_NCPU=2 "$bin" $H > "$out" 2>&1
+if [[ $? == 0 ]] && ! grep -q '^LOADER RESULT' "$out" &&
+    grep -Eq '^SHIM JUMP pc=0x90909000 cpu=0 sctlr=0x10c57878 cpsr=0x600001df t1=PARKED t0_cmd=4 wdt_rst_written=1$' "$out" &&
+    grep -Eq '^SHIM JUMP cpu1 stub pa=0x00d95000 state=PARKED .*release=0x00000000 mode=wfe' "$out"; then
+    pass=$((pass + 1))
+    echo "ok   jump :: BB2DROID_FAKE_NCPU=2 handoff-loader $H"
+else
+    fail=$((fail + 1))
+    echo "FAIL jump :: BB2DROID_FAKE_NCPU=2 handoff-loader $H"
+    tail -5 "$out"
+fi
 
 echo "flow-msm8974: $pass passed, $fail failed"
 [[ $fail == 0 ]]

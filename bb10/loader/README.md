@@ -97,9 +97,20 @@ A profile with more than two cores (`DEV_CPUS`, the Passport's 4) adds T0's side
 N cores, `rally_n`: every other core gets an argument block of its own, the same struct, and runs
 `rally_t1` on it unchanged, in a thread pinned to that core; T0 writes each command into every
 block and waits for each core to park, one after the other. `rally` then masks every online core
-at once. The Classic's build has none of it, and its image is the one built before. `handoff`
-still parks only CPU1, so on such a phone everything but `handoff --check` is refused there
-(`REFUSED-CORES`); the other commands return to QNX and run as on the Classic.
+at once. `handoff` does the same with `handoff_n`: each other core runs `handoff_t1`, trampoline 3
+and the stub unchanged, on its own block, which names its own parameter block in the trampoline
+page (`OW_PARAM_OFFSET + n * OW_PARAM_STRIDE`) and its own slot in the park page (`OWK_SLOT_1`
+at `+0x000`, `OWK_SLOT_2` at `+0x800`, `OWK_SLOT_3` at `+0xC00`; the Q20Z block keeps `+0x400`),
+where the loader writes a copy of the stub and its words. CPU0 sends `CMD_PARK` into every block,
+waits for each slot's marker in turn, and in a rehearsal writes every release word before its one
+`sev`, then waits for each core to come back. A core that does not answer ends the run as on the
+Classic, every block gets `CMD_ABORT` and every release word is written, and the loader names it
+(`the core that did not answer: cpuN`; the verdicts keep their Classic names). The Classic's
+build has none of it, and its image is the one built before. On such a phone `handoff --check`
+and the rehearsal (`--dry`) run; a real run is refused with more than two cores online
+(`REFUSED-REAL-RUN`) until the PMIC watchdog is understood (see
+[`devices/passport`](../../devices/passport/README.md)). The other commands return to QNX and
+run as on the Classic.
 
 The executable is linked with the project's own start-up code ([`bb10/common`](../common/README.md)), and the build fails if its link map shows anything taken from the BB10 SDK other than the reference to `libc.so.3`.
 
@@ -129,11 +140,16 @@ BB2DROID_EMU_PYTHON=<python with the unicorn package> bb10/loader/hosttest/run.s
    which kernel and configuration it takes by default, an explicit choice, and that it stops on a
    command line the kernel has no code for. It needs only `bb10/payload/out/payload.bin` and Python 3,
    and can be run on its own.
-6. `check-msm8974.c`, `flow-msm8974.sh` and `emu-rally-n.py` — the checks of `loader-handoff.h` with the
-   Passport's profile and a blob built for it; `handoff-loader.c` against the shim with the Passport's clock
-   and watchdog pages and the rally on four cores; and the real `rally_n` of the Passport's image under
-   Unicorn with four cores, each other core on its own block: the ordinary run, a core that never runs,
-   one on the wrong core, a T0 that never releases, and random schedules. They need
+6. `check-msm8974.c`, `flow-msm8974.sh`, `emu-rally-n.py` and `emu-handoff-n.py` — the checks of
+   `loader-handoff.h` with the Passport's profile and a blob built for it; `handoff-loader.c` against the
+   shim with the Passport's clock and watchdog pages, preserved memory at the profile's addresses, the
+   rally on four cores and the handoff rehearsal with three parked cores (and a core that does not reach
+   its stub or does not come back); the real `rally_n` of the Passport's image under Unicorn with four
+   cores, each other core on its own block: the ordinary run, a core that never runs, one on the wrong
+   core, a T0 that never releases, and random schedules; and its real `handoff_n` on the machine of
+   `handofftest.py` with four cores, each other core in its own slot: the rehearsal in both park modes,
+   a real run up to the blob's entry with three cores asleep in their stubs (a release word frees only
+   its own core), a core late to its stub, on the wrong core or not back, and random schedules. They need
    `bb10/payload/out/passport/payload.bin` (`DEVICE=passport bb10/payload/build.sh`) and
    `out/passport/handoff-loader` (`DEVICE=passport bb10/loader/build.sh`).
 

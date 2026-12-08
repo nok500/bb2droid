@@ -72,6 +72,8 @@ def parse(path, known=None):
 class World(emu.World):
     """emu.World plus the three regions outside its 16 MiB of RAM."""
 
+    cores = 2
+
     def __init__(self, elf, defs):
         self.extra = [(HIGH_PA, HIGH_LEN, (ctypes.c_ubyte * HIGH_LEN)()),
                       (PMEM_PA, PMEM_LEN, (ctypes.c_ubyte * PMEM_LEN)()),
@@ -83,7 +85,7 @@ class World(emu.World):
             self.map_page(HIGH_VA + page, HIGH_PA + page)
         self.map_page(WORDS_VA, PMEM_PA)
         self.map_page(PARK_VA, PARK_PA)
-        self.event = [False, False]   # the event register of each core (set by any core's sev)
+        self.event = [False] * self.cores  # the event register of each core (set by any core's sev)
         self.sevs = 0
         self.dgt = 5
         self.kpss_writes = []
@@ -127,7 +129,14 @@ class Cpu(emu.Cpu):
         for base, size, memory in world.extra:
             self.uc.mem_map_ptr(base, size, UC_PROT_ALL, memory)
         self.tramp = (TRAMP_PA, TRAMP_PA + world.defs["OW_PARAM_OFFSET"])  # trampoline 2 and trampoline 3
+        # What this core may touch. The defaults are the Classic's: one park page, one parameter
+        # block, one argument block; emu-handoff-n.py gives each core of four its own.
+        self.slot_pa = PARK_PA                       # the start of this core's stub and its words
         self.park = (PARK_PA, PARK_PA + world.defs["OWK_CODE_MAX"])
+        self.t0_slots = [PARK_PA]                    # the stubs whose marker and release word T0 uses
+        self.params = [TRAMP_PA + world.defs["OW_PARAM_OFFSET"]]
+        self.arg_blocks = [(emu.ARGS_PA, emu.ARGS_PA + world.defs["A_SIZE"])]
+        self.stacks = (emu.STACK_PA, emu.STACK_PA + 0x2000)
         self.sleeping = False     # stopped at a wfe, waiting for an event
         self.wfes = 0             # times a wfe was reached
         self.wakes = 0            # times an event ended (or skipped) the sleep
@@ -182,7 +191,7 @@ class Cpu(emu.Cpu):
                 self.violations.append("the stub ran with the MMU or the data cache on: pc=0x%08x" % address)
         if word == SEV:
             world.sevs += 1
-            world.event = [True, True]
+            world.event = [True] * len(world.event)
         if word == WFE:
             if not in_stub:
                 self.violations.append("wfe outside the park stub: pc=0x%08x" % address)
@@ -227,7 +236,7 @@ class Cpu(emu.Cpu):
         in_park = PARK_PA <= pa < PARK_PA + 0x1000
         if self.park[0] <= pc < self.park[1]:  # the stub: its own words and one stage word, physical
             self.stub_accesses.append((kind, pa, phase))
-            if not (in_park and size == 4 and D["OWK_MAGIC"] <= pa - PARK_PA < D["OWK_SIZE"]) and not \
+            if not (in_park and size == 4 and D["OWK_MAGIC"] <= pa - self.slot_pa < D["OWK_SIZE"]) and not \
                     (kind == "w" and pa == PMEM_PA + 4 * D["OWS_T1_STUB"]):
                 self.violations.append("stub access outside its words and its stage word: %s 0x%08x" % (kind, pa))
             return
@@ -249,32 +258,31 @@ class Cpu(emu.Cpu):
             self.parked_accesses.append((kind, pa))
         if self.walk:
             self.violations.append("data access during the set/way walk with the cache off: 0x%08x" % address)
-        param = TRAMP_PA + D["OW_PARAM_OFFSET"]
+        in_param = any(param <= pa < param + D["OWP_SIZE"] for param in self.params)
         words = PMEM_PA <= pa < PMEM_PA + 0x1000 and kind == "w" and size == 4 and \
             0xC0 * 4 <= pa - PMEM_PA <= 0xDF * 4
         if phase == "mc":      # MMU off: one stage word through the physical address, nothing else
             if not words:
                 self.violations.append("data access with the MMU off: %s 0x%08x" % (kind, pa))
         elif phase == "Mc":    # cache off, MMU on: parameter block reads, stage words
-            if not words and not (kind == "r" and param <= pa < param + D["OWP_SIZE"]):
+            if not words and not (kind == "r" and in_param):
                 self.violations.append("data access with the cache off: %s 0x%08x" % (kind, pa))
         elif emu.TIMER_PA <= pa < emu.TIMER_PA + 0x1000:
             if kind != "r":
                 self.violations.append("write to the timer page")
             world.timer = (world.timer + world.timer_step) & 0xFFFFFFFF
             world.w32(emu.TIMER_PA + 0x28, world.timer)
-        elif emu.ARGS_PA <= pa < emu.ARGS_PA + D["A_SIZE"]:
+        elif any(first <= pa < end for first, end in self.arg_blocks):
             pass
-        elif emu.STACK_PA <= pa < emu.STACK_PA + 0x2000:
+        elif self.stacks[0] <= pa < self.stacks[1]:
             if self.masked():
                 self.violations.append("stack access while masked: 0x%08x" % address)
         elif words:
             pass
-        elif kind == "r" and size == 4 and (pa in (TRAMP_PA, TRAMP_PA + D["OW_TRAMP3_OFFSET"]) or
-                                            param <= pa < param + D["OWP_SIZE"]):
+        elif kind == "r" and size == 4 and (pa in (TRAMP_PA, TRAMP_PA + D["OW_TRAMP3_OFFSET"]) or in_param):
             pass               # the identity reads and the parameter block
-        elif in_park and size == 4 and ((kind == "r" and pa == PARK_PA + D["OWK_STATE"]) or
-                                        (kind == "w" and pa == PARK_PA + D["OWK_RELEASE"])):
+        elif in_park and size == 4 and ((kind == "r" and pa in [s + D["OWK_STATE"] for s in self.t0_slots]) or
+                                        (kind == "w" and pa in [s + D["OWK_RELEASE"] for s in self.t0_slots])):
             pass               # T0, through the uncached mapping: the stub's marker and its release word
         else:
             self.violations.append("access outside the argument block/timer/stack/trace: %s 0x%08x" % (kind, address))

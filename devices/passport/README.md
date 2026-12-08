@@ -32,8 +32,9 @@ What that means for the rest of the repository:
 - **Handoff.** The idea carries over. The payload and the loader have MSM8974 builds
   (`DEVICE=passport bb10/payload/build.sh`, `DEVICE=passport bb10/loader/build.sh`): both pet the
   AP watchdog page at `0xF9017000` and count time on the MPM sleep counter, and their host tests
-  run them with models of those two pages. The loader still parks exactly one other core, and the
-  Passport has three, so on this phone it refuses `handoff` except `--check`.
+  run them with models of those two pages. The loader parks each of the three other cores in a
+  slot of its own in the park page; on this phone it runs `handoff --check` and the rehearsal,
+  and refuses a real run until the PMIC watchdog below is understood.
 - **PMIC watchdog.** `physmem-read ssbi` and `pmicwd`, and the kernel's PMIC watchdog driver,
   talk to the PM8922 over SSBI. The Passport needs an SPMI version of both.
 - **TrustZone watchdog.** Not studied. Whether the Passport firmware has one of the same design,
@@ -87,7 +88,12 @@ repository: it describes one handset. Publish only the layout facts that hold fo
    mask every core (CPSR `0x6000019f` on all four), hold 10 and 100 ms on the MPM count (327 and
    3276 ticks; the loop count agrees), release, and every core unmasks and returns; QNX goes on.
    Each other core parked within a few iterations of T0's GO.
-8. **The memory banks given to Linux** (`LINUX_BANKS`): decided, not measured. The first
+8. **The handoff with three parked cores**: built and tested on the computer, not yet on the
+   phone. Each other core parks in a slot of its own in the park page (`+0x000`, `+0x800`,
+   `+0xC00`). `handoff --check` and the rehearsal (`--dry`) run on four cores; a real run is
+   refused (`REFUSED-REAL-RUN`) until the PMIC watchdog is understood. The next phone step
+   is `handoff --dry` with a Passport blob, the trace object and the park page reserved.
+9. **The memory banks given to Linux** (`LINUX_BANKS`): decided, not measured. The first
    kernels get the high bank, `0x80000000`–`0xDFFFFFFF` (see "Decisions").
 
 Do not run a tool built for the Classic on a Passport. `physmem-read` and `register-dump` read
@@ -99,6 +105,8 @@ the phone. Build with `DEVICE=passport`, which allows only what the profile supp
 
 | Date | Decision | Why |
 |---|---|---|
+| 2026-12-08 | Each other core parks in a slot of its own in the one park page (`+0x000`, `+0x800`, `+0xC00`), with its own parameter block in the trampoline page | The stub, trampoline 3 and `handoff_t1` stay unchanged, each core waking only on its own release word; one page keeps the reservation and the kernel's `q20_park=` as they are |
+| 2026-12-08 | On four cores the loader allows `handoff --check` and the rehearsal, and refuses a real run | The rehearsal proves the parking on the phone and comes back; a real run needs the PMIC watchdog and its pause, which are not known yet |
 | 2026-12-08 | The payload counts time on the MPM sleep counter (`0xFC4A3000`, 32768 Hz), not the ARM generic timer | A plain memory read, so the payload's static checks allow no new instruction; 33 ticks per millisecond makes waits 0.7 % long, harmless against a 26 s bite |
 | 2026-12-08 | The first kernels get the high bank only (`0x80000000`–`0xDFFFFFFF`), loaded at `0x80008000` | A 3.4 kernel cannot use RAM below where it is loaded, and the low bank starts with BB10's preserved memory, firmware and boot image; 1.5 GiB is enough for a first Android boot, and the free low RAM can be added later |
 | 2026-12-08 | No AP watchdog reprogramming on the MSM8974 | The Classic's sequence is the stock BB10 one for its block; the Passport's stock sequence is not known, so the payload only pets |

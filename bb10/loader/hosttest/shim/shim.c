@@ -58,8 +58,9 @@
  *   BB2DROID_FAKE_PARK          the "bb2droid_park" entry of the table of contents: "none", "moved" (one page
  *                          higher than the default 0xbff7b000), "small" (0x800 bytes), "badsum",
  *                          "outside" (at 0xbfe00000, not in the free tail), "onobject" (inside bb2droid_trace)
- *   BB2DROID_FAKE_T1_NOSTUB     handoff: CPU1 gets CMD_PARK but its marker never appears in the park page
- *   BB2DROID_FAKE_T1_NOBACK     handoff: CPU1 reaches the stub and never leaves it (with BB2DROID_FAKE_T1_NOSTUB:
+ *   BB2DROID_FAKE_T1_NOSTUB=n   handoff: CPUn (1 on the Classic) gets CMD_PARK but its marker never appears
+ *                          in its slot of the park page
+ *   BB2DROID_FAKE_T1_NOBACK=n   handoff: CPUn reaches the stub and never leaves it (with BB2DROID_FAKE_T1_NOSTUB:
  *                          it never shows its marker and never comes back either)
  *   BB2DROID_FAKE_T1_BADTT      handoff: CPU1 finds another TTBR0 than expected
  *   BB2DROID_FAKE_RWFAIL=park   only the writable mapping of the park page fails
@@ -116,9 +117,11 @@ static uint32_t l2_page[PAGE / 4] __attribute__((aligned(4096)));
 static uint32_t kern_l2_page[PAGE / 4] __attribute__((aligned(4096))); /* BB2DROID_FAKE_PHYS layouts */
 #define KERN_L2_PA 0x80248000u
 static unsigned char toc_page[PAGE] __attribute__((aligned(4096))); /* preservedmem table of contents */
-#define PMEM_OBJECT_PA 0xBFEFB000u
+/* The objects pmem-object reserves first in the profile's free tail: the trace object, then the
+ * park page (on the Classic 0xbfefb000 and 0xbff7b000). */
+#define PMEM_OBJECT_PA DEV_PMEM_TAIL_FIRST
 static uint32_t pmem_object_pa = PMEM_OBJECT_PA;
-#define PARK_OBJECT_PA 0xBFF7B000u
+#define PARK_OBJECT_PA (DEV_PMEM_TAIL_FIRST + 0x80000u)
 static uint32_t park_object_pa = PARK_OBJECT_PA;
 static unsigned char arena[ARENA_LEN] __attribute__((aligned(4096)));
 static uint32_t arena_used;
@@ -165,7 +168,7 @@ static uint32_t pmem_page[0x1000 / 4] __attribute__((aligned(4096))); /* the tra
 static uint32_t ring_page[0x1000 / 4] __attribute__((aligned(4096))); /* start of a kernel ring half */
 static uint32_t crumb_page[0x1000 / 4] __attribute__((aligned(4096))); /* the Linux kernel's breadcrumb page */
 static volatile uint32_t park_page[0x1000 / 4] __attribute__((aligned(4096))); /* CPU1's park page (bb2droid_park) */
-static volatile int sev_event;                                         /* CPU1's event register */
+static volatile uint32_t sev_count; /* how many times T0 has run sev: each core in its stub wakes on a new one */
 
 static unsigned crumb_nonzero(void)
 {
@@ -438,7 +441,7 @@ __attribute__((constructor)) static void shim_init(void)
             park_object_pa = pmem_object_pa + 0x3000u;
         for (i = 0; i < n; i++) {
             unsigned char *e = toc_page + at * 0x60u;
-            uint32_t offset = i == 5 ? pmem_object_pa - 0xBF1F7000u : i == 6 ? park_object_pa - 0xBF1F7000u :
+            uint32_t offset = i == 5 ? pmem_object_pa - DEV_PMEM_BASE : i == 6 ? park_object_pa - DEV_PMEM_BASE :
                               stock[i].offset;
             uint32_t size = i == 6 && park && strcmp(park, "small") == 0 ? 0x800u : stock[i].size, sum = 0;
 
@@ -624,7 +627,7 @@ void *shim_mmap64(void *address, size_t length, int prot, int flags, int fd, off
         fprintf(stderr, "shim: executable physical mapping requested\n");
         abort();
     }
-    if (pa == 0xBF1F7000u && length <= PAGE)
+    if (pa == DEV_PMEM_BASE && length <= PAGE)
         return toc_page;
     if (pa == TZBUF_PA && length <= PAGE && !fake_is("BB2DROID_FAKE_TZBUF", "nomap")) {
         printf("SHIM tz buffer page mapped read-only (prot=0x%x)\n", (unsigned)prot);
@@ -1215,6 +1218,52 @@ static int m_mmucycle(struct crit_args *a, int dry)
 }
 
 static void stage_word(const struct crit_args *a, uint32_t stage);
+#if DEV_CPUS > 2
+static const struct crit_args *shim_main_block; /* T0's block in handoff_n, set before GO */
+#endif
+
+/* The offset of a core's slot in the park page: 0 on the Classic; on a phone with more cores the
+ * block's place in sec_base names the core, and OWK_SLOT_n its slot. */
+static uint32_t park_slot_of(const struct crit_args *a)
+{
+#if DEV_CPUS > 2
+    static const uint32_t slots[] = {OWK_SLOT_1, OWK_SLOT_2, OWK_SLOT_3};
+    const struct crit_args *main_block = shim_main_block;
+
+    if (main_block && a != main_block) {
+        uint32_t n = (uint32_t)(a - (const struct crit_args *)(uintptr_t)main_block->sec_base);
+
+        if (n >= main_block->sec_count || n >= sizeof(slots) / sizeof(slots[0]))
+            model_fault("handoff: a T1 block that is not one of sec_base's");
+        return slots[n];
+    }
+#else
+    (void)a;
+#endif
+    return 0;
+}
+
+/* Whether the switch names the core whose slot this is: its value is the core's number. */
+static int fake_core(const char *name, uint32_t slot)
+{
+    const char *value = fake(name);
+    uint32_t core = slot == 0 ? 1 : 2;
+
+#if DEV_CPUS > 2
+    core = slot == OWK_SLOT_1 ? 1 : slot == OWK_SLOT_2 ? 2 : 3;
+#endif
+    return value && strtoul(value, 0, 10) == core;
+}
+
+/* T0's block: on the Classic the one block; in handoff_n the block whose sec_base names this one. */
+static const struct crit_args *main_of(const struct crit_args *a)
+{
+#if DEV_CPUS > 2
+    if (shim_main_block)
+        return shim_main_block;
+#endif
+    return a;
+}
 
 /* What the model waits for in real time where the device counts calibrated iterations. */
 #define MODEL_WAIT_US 300000u
@@ -1226,9 +1275,13 @@ static uint32_t m_park_path(struct crit_args *a, int *rc)
 {
     const uint32_t tramp3_len = (uint32_t)(crit_tramp3_end_real - crit_tramp3_real);
     const uint32_t stub_len = (uint32_t)(crit_park_end_real - crit_park_real);
-    const uint32_t ret = a->tramp_entry + OW_TRAMP3_OFFSET + (uint32_t)(crit_tramp3_ret_real - crit_tramp3_real);
+    const uint32_t ret = main_of(a)->tramp_entry + OW_TRAMP3_OFFSET + (uint32_t)(crit_tramp3_ret_real - crit_tramp3_real);
     uint32_t param[OWP_SIZE / 4], crumb = 0, target, state, count, looks = 0, cap, mode;
     int rehearsal = !(a->flags & F_OW_JUMP);
+    const uint32_t slot = park_slot_of(a);
+    const struct crit_args *const m = main_of(a); /* the trampoline and the word page are T0's */
+    volatile uint32_t *const pp = park_page + slot / 4;
+    uint32_t events = sev_count;
 
     a->t1_ttbr0_seen = fake("BB2DROID_FAKE_T1_BADTT") ? TTBR0_VALUE + 0x4000u : TTBR0_VALUE;
     if (a->t1_ttbr0_seen != a->exp_ttbr0 || (a->t1_ttbcr_seen = current_ttbcr()) != a->exp_ttbcr) {
@@ -1236,70 +1289,70 @@ static uint32_t m_park_path(struct crit_args *a, int *rc)
         return T1_BADTT;
     }
     crumb |= T1CR_TABLE;
-    if (a->tramp3_entry != a->tramp_entry + OW_TRAMP3_OFFSET || tramp3_len > OW_PARAM_OFFSET - OW_TRAMP3_OFFSET ||
+    if (a->tramp3_entry != m->tramp_entry + OW_TRAMP3_OFFSET || tramp3_len > OW_PARAM_OFFSET - OW_TRAMP3_OFFSET ||
         memcmp(arena_at(a->tramp3_entry, tramp3_len), crit_tramp3_real, tramp3_len) != 0)
         model_fault("handoff: the copy of trampoline 3 is not where tramp3_entry says");
     if (a->park_ret != ret)
         model_fault("handoff: park_ret is not the return entry of the trampoline 3 copy");
     memcpy(&a->t1_probe_ident, arena_at(a->tramp3_entry, 4), 4);
     memcpy(param, arena_at(a->ow_param, OWP_SIZE), sizeof(param));
-    if (param[OWP_PARK_PA / 4] != park_object_pa || a->park_va != (uint32_t)(uintptr_t)park_page)
-        model_fault("handoff: the parameter block or park_va does not name the park page");
+    if (param[OWP_PARK_PA / 4] != park_object_pa + slot || a->park_va != (uint32_t)(uintptr_t)pp)
+        model_fault("handoff: the parameter block or park_va does not name this core's slot in the park page");
     crumb |= T1CR_TRAMP_IN;
     a->t1_crumb = crumb;
     a->t1_csselr_save = tl_csselr;
     a->t1_sctlr_before = SCTLR_VALUE;
     /* --- the stub: what the page must hold when CPU1 gets there */
-    mode = park_page[OWK_MODE / 4];
-    cap = park_page[OWK_CAP / 4];
-    if (stub_len > OWK_CODE_MAX || memcmp((const void *)park_page, crit_park_real, stub_len) != 0)
+    mode = pp[OWK_MODE / 4];
+    cap = pp[OWK_CAP / 4];
+    if (stub_len > OWK_CODE_MAX || memcmp((const void *)pp, crit_park_real, stub_len) != 0)
         model_fault("handoff: the park page does not start with the stub's code");
-    if (park_page[OWK_MAGIC / 4] != OWK_MAGIC_VALUE || (mode != OWK_MODE_WFE && mode != OWK_MODE_POLL) ||
-        park_page[OWK_WORDS_PA / 4] != (a->words_va ? pmem_object_pa : 0) ||
-        park_page[OWK_REHEARSAL / 4] != (uint32_t)rehearsal)
+    if (pp[OWK_MAGIC / 4] != OWK_MAGIC_VALUE || (mode != OWK_MODE_WFE && mode != OWK_MODE_POLL) ||
+        pp[OWK_WORDS_PA / 4] != (m->words_va ? pmem_object_pa : 0) ||
+        pp[OWK_REHEARSAL / 4] != (uint32_t)rehearsal)
         model_fault("handoff: the park page's words (magic, mode, trace page, rehearsal flag)");
-    if (cap != 0 ? (!rehearsal || mode != OWK_MODE_POLL || park_page[OWK_CAP_ADDR / 4] != ret) :
-                   park_page[OWK_CAP_ADDR / 4] != 0)
+    if (cap != 0 ? (!rehearsal || mode != OWK_MODE_POLL || pp[OWK_CAP_ADDR / 4] != ret) :
+                   pp[OWK_CAP_ADDR / 4] != 0)
         model_fault("handoff: the stub's cap is for a rehearsal in poll mode only, with the return address");
-    if (mode == OWK_MODE_POLL && park_page[OWK_DELAY / 4] == 0)
+    if (mode == OWK_MODE_POLL && pp[OWK_DELAY / 4] == 0)
         model_fault("handoff: poll mode without a delay count");
-    if (fake("BB2DROID_FAKE_T1_NOSTUB")) { /* the marker never appears; T0 backs out and leaves the address */
-        if (fake("BB2DROID_FAKE_T1_NOBACK"))
+    if (fake_core("BB2DROID_FAKE_T1_NOSTUB", slot)) { /* the marker never appears; T0 backs out and leaves the address */
+        if (fake_core("BB2DROID_FAKE_T1_NOBACK", slot))
             for (;;)
                 pause();
-        while (park_page[OWK_RELEASE / 4] == 0)
+        while (pp[OWK_RELEASE / 4] == 0)
             usleep(100);
     } else {
-        if (park_page[OWK_RELEASE / 4] != 0)
+        if (pp[OWK_RELEASE / 4] != 0)
             model_fault("handoff: the release word is not 0 when CPU1 enters the stub");
-        park_page[OWK_SCTLR / 4] = SCTLR_VALUE & ~5u;
-        park_page[OWK_MPIDR / 4] = a->t1_mpidr;
-        park_page[OWK_LOOPS / 4] = 0;
-        if (park_page[OWK_WORDS_PA / 4])
-            stage_word(a, OWS_T1_STUB);
-        park_page[OWK_STATE / 4] = OWK_PARKED;
-        if (fake("BB2DROID_FAKE_T1_NOBACK"))
+        pp[OWK_SCTLR / 4] = SCTLR_VALUE & ~5u;
+        pp[OWK_MPIDR / 4] = a->t1_mpidr;
+        pp[OWK_LOOPS / 4] = 0;
+        if (pp[OWK_WORDS_PA / 4])
+            stage_word(m, OWS_T1_STUB);
+        pp[OWK_STATE / 4] = OWK_PARKED;
+        if (fake_core("BB2DROID_FAKE_T1_NOBACK", slot))
             for (;;)
                 pause();
     }
     state = OWK_RELEASED;
-    while ((target = park_page[OWK_RELEASE / 4]) == 0) {
-        park_page[OWK_LOOPS / 4] = ++looks;
-        if (cap != 0 && looks >= cap && park_page[OWK_CAP_ADDR / 4] != 0) {
-            target = park_page[OWK_CAP_ADDR / 4];
+    while ((target = pp[OWK_RELEASE / 4]) == 0) {
+        pp[OWK_LOOPS / 4] = ++looks;
+        if (cap != 0 && looks >= cap && pp[OWK_CAP_ADDR / 4] != 0) {
+            target = pp[OWK_CAP_ADDR / 4];
             state = OWK_CAPPED;
             break;
         }
         if (mode == OWK_MODE_WFE) {
-            while (!sev_event) /* asleep: nothing but an event wakes it */
+            while (sev_count == events) /* asleep: nothing but an event wakes it */
                 usleep(100);
-            sev_event = 0;
+            events = sev_count;
         } else {
             usleep(1000);
         }
     }
-    park_page[OWK_TAKEN / 4] = target;
-    park_page[OWK_STATE / 4] = state;
+    pp[OWK_TAKEN / 4] = target;
+    pp[OWK_STATE / 4] = state;
     if (target != ret)
         model_fault("handoff: the release word does not hold the return entry of trampoline 3");
     crumb |= T1CR_M_BACK | T1CR_BACK | T1CR_RESTORED;
@@ -1368,10 +1421,39 @@ static void stage_word(const struct crit_args *a, uint32_t stage)
         pmem_page[stage] = OWS_BASE | stage;
 }
 
-static int m_handoff(struct crit_args *a, int dry)
+/* Whether a byte offset in the park page lies in the stub and words of CPU2's or CPU3's slot. */
+static int in_other_slot(uint32_t offset, uint32_t n)
 {
-    uint32_t crumb = CR_MASKED, first_word, i;
+    uint32_t k;
+
+    for (k = 1; k < n; k++) {
+        uint32_t slot = k == 1 ? OWK_SLOT_2 : OWK_SLOT_3;
+
+        if (offset >= slot && offset < slot + OWK_SIZE)
+            return 1;
+    }
+    return 0;
+}
+
+/* T0 of handoff and, on a phone with more cores, of handoff_n: the other cores are the blocks
+ * s[0..n-1], each with its slot in the park page (the Classic: s = a, n = 1, the slot the page). */
+static int handoff_model(struct crit_args *a, int dry, int many)
+{
+    uint32_t crumb = CR_MASKED, first_word, i, k;
     int rc = CRIT_OK;
+    struct crit_args *s = a;
+    uint32_t n = 1;
+
+#if DEV_CPUS > 2
+    if (many) {
+        s = (struct crit_args *)(uintptr_t)a->sec_base;
+        n = a->sec_count;
+        a->sec_failed = 0xFFFFFFFFu;
+        shim_main_block = a;
+    }
+#else
+    (void)many;
+#endif
 
     if (dry)
         model_fault("handoff: the nop copy is never called (--dry is a rehearsal with the real code)");
@@ -1390,9 +1472,22 @@ static int m_handoff(struct crit_args *a, int dry)
         crumb |= CR_CHECKED;
         stage_word(a, OWS_MASKED);
         a->t_start = sample(a->timer_va);
-        if (rally_go(a) != 0)
+        if (n == 0)
             rc = CRIT_E_NOPARK;
-        else
+        for (k = 0; k < n; k++)
+            s[k].t0_cmd = CMD_GO;
+        for (k = 0; rc == CRIT_OK && k < n; k++) {
+            uint32_t count = a->poll_iters;
+
+            (void)waiteq(&s[k].t1_state, T1_READY, &count, 0, 0, &no_ticks, 0);
+            s[k].poll_left = a->poll_left = count;
+            s[k].t1_seen = a->t1_seen = s[k].t1_state;
+            if (s[k].t1_seen != T1_PARKED) {
+                a->sec_failed = k;
+                rc = CRIT_E_NOPARK;
+            }
+        }
+        if (rc == CRIT_OK)
             crumb |= CR_RALLIED;
     }
     if (rc == CRIT_OK) {
@@ -1473,7 +1568,8 @@ static int m_handoff(struct crit_args *a, int dry)
             uint32_t any = 0, h_any = 0;
 
             for (i = OWK_SIZE / 4; i < PAGE / 4; i++)
-                if ((i < OWQ_OFFSET / 4 || i >= (OWQ_OFFSET + OWQ_BYTES) / 4) && park_page[i] != 0)
+                if ((i < OWQ_OFFSET / 4 || i >= (OWQ_OFFSET + OWQ_BYTES) / 4) && !in_other_slot(i * 4, n) &&
+                    park_page[i] != 0)
                     model_fault("handoff: the park page is not zero behind the stub's words and outside the Q20Z block");
             for (i = 0; i < OWQ_BYTES; i++)
                 any |= zb[i];
@@ -1526,33 +1622,45 @@ static int m_handoff(struct crit_args *a, int dry)
         if (a->park_va != (uint32_t)(uintptr_t)park_page || param[OWP_PARK_PA / 4] != park_object_pa ||
             a->park_iters == 0 || a->back_iters == 0)
             model_fault("handoff: park_va, the parameter block's park address or the two caps");
-        a->t0_cmd = CMD_PARK;
-        for (waited = 0; waited < MODEL_WAIT_US && park_page[OWK_STATE / 4] != OWK_PARKED; waited += 100)
-            usleep(100);
-        a->park_seen = park_page[OWK_STATE / 4];
-        a->park_left = a->park_seen == OWK_PARKED ? 1 + (MODEL_WAIT_US - waited) : 0;
-        if (a->park_seen != OWK_PARKED) {
+        for (k = 0; k < n; k++)
+            s[k].t0_cmd = CMD_PARK;
+        for (k = 0; k < n; k++) { /* each marker in its own slot, read through the mapping */
+            volatile uint32_t *pp = park_page + park_slot_of(&s[k]) / 4;
+
+            for (waited = 0; waited < MODEL_WAIT_US && pp[OWK_STATE / 4] != OWK_PARKED; waited += 100)
+                usleep(100);
+            s[k].park_seen = a->park_seen = pp[OWK_STATE / 4];
+            s[k].park_left = a->park_left = a->park_seen == OWK_PARKED ? 1 + (MODEL_WAIT_US - waited) : 0;
+            if (a->park_seen != OWK_PARKED)
+                break;
+        }
+        if (k < n) {
             rc = CRIT_E_NOSTUB;
-            park_page[OWK_RELEASE / 4] = a->park_ret; /* a late CPU1 finds its way back */
-            sev_event = 1;
+            if (s != a)
+                a->sec_failed = k;
+            for (k = 0; k < n; k++) /* a late core finds its way back */
+                park_page[(park_slot_of(&s[k]) + OWK_RELEASE) / 4] = a->park_ret;
+            sev_count++;
             crumb |= CR_TTBCR_RS | CR_TTBR0_RS | CR_TLB2;
             a->ttbr0_after = TTBR0_VALUE;
             a->ttbcr_after = a->ttbcr_seen;
             a->sctlr_after = SCTLR_VALUE;
             a->t_end = sample(a->timer_va);
-            a->t0_cmd = CMD_ABORT;
+            for (k = 0; k < n; k++)
+                s[k].t0_cmd = CMD_ABORT;
             goto out;
         }
         crumb |= CR_T1_STUB;
         stage_word(a, OWS_T1_SEEN);
         if (go == OWP_GO_MAGIC) {
-            a->t0_cmd = CMD_COMMIT;
+            for (k = 0; k < n; k++)
+                s[k].t0_cmd = CMD_COMMIT;
             stage_word(a, OWS_COMMIT);
             stage_word(a, OWS_C_OFF);
             stage_word(a, OWS_M_OFF);
             printf("SHIM JUMP pc=0x%08x cpu=%u sctlr=0x%08x cpsr=0x%08x t1=%s t0_cmd=%u wdt_rst_written=%u\n",
                    param[OWP_BLOB / 4], tl_cpu, SCTLR_VALUE & ~5u, tl_cpsr,
-                   a->t1_state == T1_PARKED ? "PARKED" : "?", (unsigned)a->t0_cmd, kpss_rw[OWH_KPSS_WDT_RST / 4]);
+                   s[0].t1_state == T1_PARKED ? "PARKED" : "?", (unsigned)s[0].t0_cmd, kpss_rw[OWH_KPSS_WDT_RST / 4]);
             printf("SHIM JUMP cpu1 stub pa=0x%08x state=%s sctlr=0x%08x mpidr=0x%08x release=0x%08x mode=%s cap=%u "
                    "rehearsal_flag=%u\n",
                    param[OWP_PARK_PA / 4], park_page[OWK_STATE / 4] == OWK_PARKED ? "PARKED" : "?",
@@ -1605,21 +1713,28 @@ static int m_handoff(struct crit_args *a, int dry)
         a->ttbcr_after = a->ttbcr_seen;
         a->sctlr_after = SCTLR_VALUE;
         a->t_end = sample(a->timer_va);
-        park_page[OWK_RELEASE / 4] = a->park_ret; /* bring CPU1 back from the stub */
-        sev_event = 1;
-        for (waited = 0; waited < MODEL_WAIT_US && a->t1_state != T1_BACK; waited += 100)
-            usleep(100);
-        a->t1_back_seen = a->t1_state;
-        a->back_left = a->t1_back_seen == T1_BACK ? 1 + (MODEL_WAIT_US - waited) : 0;
-        if (a->t1_back_seen != T1_BACK) {
-            rc = CRIT_E_NOBACK;
-            a->t0_cmd = CMD_ABORT;
-        } else {
-            crumb |= CR_T1_BACK | CR_RELEASED;
-            a->t0_cmd = CMD_RELEASE;
+        for (k = 0; k < n; k++) /* bring every core back from its stub, then one sev */
+            park_page[(park_slot_of(&s[k]) + OWK_RELEASE) / 4] = a->park_ret;
+        sev_count++;
+        for (k = 0; k < n; k++) {
+            for (waited = 0; waited < MODEL_WAIT_US && s[k].t1_state != T1_BACK; waited += 100)
+                usleep(100);
+            s[k].t1_back_seen = a->t1_back_seen = s[k].t1_state;
+            s[k].back_left = a->back_left = a->t1_back_seen == T1_BACK ? 1 + (MODEL_WAIT_US - waited) : 0;
+            if (a->t1_back_seen != T1_BACK) {
+                rc = CRIT_E_NOBACK;
+                if (s != a)
+                    a->sec_failed = k;
+                break;
+            }
         }
+        if (rc == CRIT_OK)
+            crumb |= CR_T1_BACK | CR_RELEASED;
+        for (k = 0; k < n; k++)
+            s[k].t0_cmd = rc == CRIT_OK ? CMD_RELEASE : CMD_ABORT;
     } else {
-        a->t0_cmd = CMD_ABORT;
+        for (k = 0; k < n; k++)
+            s[k].t0_cmd = CMD_ABORT;
     }
 out:
     a->cpsr_end = tl_cpsr;
@@ -1627,6 +1742,11 @@ out:
     a->crumb = crumb | CR_UNMASKED;
     return rc;
 }
+
+static int m_handoff(struct crit_args *a, int dry) { return handoff_model(a, dry, 0); }
+#if DEV_CPUS > 2
+static int m_handoff_n(struct crit_args *a, int dry) { return handoff_model(a, dry, 1); }
+#endif
 
 #define MODEL(name)                                                         \
     int crit_##name##_real(struct crit_args *a) { return m_##name(a, 0); } \
@@ -1642,4 +1762,5 @@ MODEL(handoff_t1)
 MODEL(handoff)
 #if DEV_CPUS > 2
 MODEL(rally_n)
+MODEL(handoff_n)
 #endif

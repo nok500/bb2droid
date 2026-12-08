@@ -126,6 +126,14 @@
 #define OWP_GO_MAGIC 0x4F4E4557
 #define OW_PARAM_OFFSET 0x800 /* of the parameter block inside the trampoline page */
 #define OW_TRAMP3_OFFSET 0x400 /* of trampoline 3 (CPU1) inside the trampoline page */
+/* More than two cores: core n (1..3) gets a parameter block of its own at OW_PARAM_OFFSET +
+ * n * OW_PARAM_STRIDE, the same words, of which trampoline 3 reads only OWP_PARK_PA, and a slot of
+ * its own in the park page (OWK_SLOT_n): a copy of the stub and its words, at the same offsets
+ * from the slot as they are from the page on the Classic. The Q20Z block keeps OWQ_OFFSET. */
+#define OW_PARAM_STRIDE 0x20
+#define OWK_SLOT_1 0x000
+#define OWK_SLOT_2 0x800
+#define OWK_SLOT_3 0xC00
 
 /* The park page: one page of this boot's preservedmem object "bb2droid_park", outside
  * every memory bank the Linux kernel is given. The loader writes the stub's code to its start and
@@ -387,7 +395,8 @@ CRIT_DECLARE(ttbr);
 CRIT_DECLARE(mmucycle);
 CRIT_DECLARE(handoff_t1);
 CRIT_DECLARE(handoff);
-CRIT_DECLARE(rally_n); /* only in a build for more than two cores */
+CRIT_DECLARE(rally_n);   /* only in a build for more than two cores */
+CRIT_DECLARE(handoff_n); /* the same */
 extern const unsigned char __crit_begin[], __crit_end[], __dry_begin[], __dry_end[];
 extern const unsigned char crit_tramp_real[], crit_tramp_end_real[];
 extern const unsigned char crit_tramp_dry[], crit_tramp_end_dry[];

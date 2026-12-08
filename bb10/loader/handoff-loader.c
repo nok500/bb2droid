@@ -1409,6 +1409,42 @@ static int sec_finish(int t0_rc)
     return bad;
 }
 
+/* The slot of the n-th other core (0 = CPU1) in the park page. */
+static uint32_t sec_slot(uint32_t n)
+{
+    return n == 0 ? OWK_SLOT_1 : n == 1 ? OWK_SLOT_2 : OWK_SLOT_3;
+}
+
+/* handoff: CPU1's block holds what the main block holds on the Classic for its one other core.
+ * Copied into the main block, the reports and checks written for CPU1 read it there. */
+static void sec_to_main(struct crit_args *a)
+{
+    const struct crit_args *s = &g_sec[0];
+
+    a->t1_state = s->t1_state;
+    a->t1_result = s->t1_result;
+    a->t1_exit_reason = s->t1_exit_reason;
+    a->t1_cpsr_before = s->t1_cpsr_before;
+    a->t1_cpsr_masked = s->t1_cpsr_masked;
+    a->t1_cpsr_after = s->t1_cpsr_after;
+    a->t1_mpidr = s->t1_mpidr;
+    a->t1_go_left = s->t1_go_left;
+    a->t1_rel_left = s->t1_rel_left;
+    a->t1_ttbr0_seen = s->t1_ttbr0_seen;
+    a->t1_ttbcr_seen = s->t1_ttbcr_seen;
+    a->t1_probe_ident = s->t1_probe_ident;
+    a->t1_csselr_save = s->t1_csselr_save;
+    a->t1_sctlr_before = s->t1_sctlr_before;
+    a->t1_sctlr_after = s->t1_sctlr_after;
+    a->t1_ttbr0_after = s->t1_ttbr0_after;
+    a->t1_ttbcr_after = s->t1_ttbcr_after;
+    a->t1_crumb = s->t1_crumb;
+    a->park_seen = s->park_seen;
+    a->park_left = s->park_left;
+    a->t1_back_seen = s->t1_back_seen;
+    a->back_left = s->back_left;
+}
+
 /* rally on every core: CPU0 masks, every other core masks in its own thread, all of them hold
  * together for ms, then each unmasks. */
 static int cmd_rally_n(uint32_t ms)
@@ -2686,15 +2722,17 @@ static int cmd_handoff(const char *path, uint32_t pmem_base, uint32_t park_base,
     volatile int guarded = 0;
     int rc, bad, sync_rc, rt_filled, seg_fd = -1;
 
-#if DEV_CPUS != 2
-    /* The masked sections park exactly one other core (CPU1). With more cores the others would
-     * keep running QNX while CPU0 switches its tables and turns its MMU off, so only --check
-     * (nothing masked) runs until they park all of them. The test reads the system page, not
-     * DEV_CPUS: a constant would let the compiler drop the masked path the build checks look at. */
-    if (!check_only && _syspage_ptr->num_cpu > 2) {
-        out("LOADER handoff num_cpu=%u: the loader parks only CPU1 so far, so only --check runs\n",
+#if DEV_CPUS > 2
+    /* Every other core parks in a slot of its own (handoff_n), and a rehearsal brings them all
+     * back. A real run stays refused on such a phone until what it needs is known: the PMIC
+     * watchdog and its pause (stage 3 of devices/passport/README.md). The test reads the system
+     * page, not DEV_CPUS: a constant would let the compiler drop the masked path the build checks
+     * look at. */
+    if (!check_only && !rehearse && _syspage_ptr->num_cpu > 2) {
+        out("LOADER handoff num_cpu=%u: a real run is not allowed on this phone yet; --dry (the rehearsal) "
+            "and --check run\n",
             (unsigned)_syspage_ptr->num_cpu);
-        return tio_end(3, "REFUSED-CORES");
+        return tio_end(3, "REFUSED-REAL-RUN");
     }
 #endif
 
@@ -3142,6 +3180,17 @@ static int cmd_handoff(const char *path, uint32_t pmem_base, uint32_t park_base,
     param[OWP_BLOB / 4] = blob_pa;
     param[OWP_GO / 4] = rehearse ? 0 : OWP_GO_MAGIC;
     param[OWP_PARK_PA / 4] = park_base;
+#if DEV_CPUS > 2
+    for (i = 0; i < SEC_MAX; i++) { /* one for each other core: its own slot in the park page */
+        volatile uint32_t *own = (volatile uint32_t *)(void *)(tramp_va + OW_PARAM_OFFSET + (i + 1) * OW_PARAM_STRIDE);
+
+        own[OWP_WORDS_VA / 4] = param[OWP_WORDS_VA / 4];
+        own[OWP_WORDS_PA / 4] = param[OWP_WORDS_PA / 4];
+        own[OWP_BLOB / 4] = param[OWP_BLOB / 4];
+        own[OWP_GO / 4] = param[OWP_GO / 4];
+        own[OWP_PARK_PA / 4] = park_base + sec_slot(i);
+    }
+#endif
     /* The park page: the stub and its words, all of it through the uncached mapping. */
     guarded = 0;
     if (TIO_GUARD()) {
@@ -3182,6 +3231,46 @@ static int cmd_handoff(const char *path, uint32_t pmem_base, uint32_t park_base,
         (unsigned long)stub_len, (unsigned long)*(const uint32_t *)(const void *)stub, mode_name,
         (unsigned long)cap_for(1), (unsigned long)(rehearse && park_mode == OWK_MODE_POLL ? PARK_POLL_CAP : 0),
         (unsigned long)park_bad);
+#if DEV_CPUS > 2
+    /* The slots of CPU2 and CPU3: the same stub and words, at the same offsets from the slot. */
+    if (guarded && park_bad == 0) {
+        guarded = 0;
+        if (TIO_GUARD()) {
+            uint32_t cap = rehearse && park_mode == OWK_MODE_POLL ? PARK_POLL_CAP : 0, n;
+
+            for (n = 1; n < SEC_MAX && n + 1 < _syspage_ptr->num_cpu; n++) { /* the cores that are online */
+                volatile uint32_t *slot = park + sec_slot(n) / 4;
+
+                for (i = 0; i < stub_len / 4; i++)
+                    slot[i] = ((const uint32_t *)(const void *)stub)[i];
+                slot[OWK_MAGIC / 4] = OWK_MAGIC_VALUE;
+                slot[OWK_VERSION / 4] = LOADER_VERSION_WORD;
+                slot[OWK_MODE / 4] = park_mode;
+                slot[OWK_DELAY / 4] = cap_for(1);
+                slot[OWK_CAP / 4] = cap;
+                slot[OWK_CAP_ADDR / 4] = cap ? park_ret : 0;
+                slot[OWK_WORDS_PA / 4] = words ? words_pa : 0;
+                slot[OWK_RUN_ID / 4] = run_id;
+                slot[OWK_REHEARSAL / 4] = rehearse ? 1u : 0u;
+                for (i = 0; i < stub_len / 4; i++)
+                    if (slot[i] != ((const uint32_t *)(const void *)stub)[i])
+                        park_bad++;
+                if (slot[OWK_MAGIC / 4] != OWK_MAGIC_VALUE || slot[OWK_RELEASE / 4] != 0 ||
+                    slot[OWK_STATE / 4] != 0 || slot[OWK_MODE / 4] != park_mode ||
+                    slot[OWK_CAP_ADDR / 4] != (cap ? park_ret : 0))
+                    park_bad++;
+            }
+            guarded = 1;
+            TIO_UNGUARD();
+        } else {
+            out("LOADER handoff park page write (the other slots)");
+            tio_report_fault();
+        }
+        if (_syspage_ptr->num_cpu > 2)
+            out("LOADER handoff park page: the slots of cpu2..cpu%u from +0x%x written, read back wrong_words=%lu\n",
+                (unsigned)_syspage_ptr->num_cpu - 1, (unsigned)sec_slot(1), (unsigned long)park_bad);
+    }
+#endif
     if (!guarded || park_bad != 0)
         return tio_end(2, "PARK-PAGE-WRITE-FAILED");
     memset(a, 0, sizeof(*a));
@@ -3208,8 +3297,25 @@ static int cmd_handoff(const char *path, uint32_t pmem_base, uint32_t park_base,
     a->park_iters = cap_for(PARK_MS);
     a->back_iters = cap_for(BACK_MS);
     g_t1_fn = crit_handoff_t1_real;
+#if DEV_CPUS > 2
+    if ((rc = sec_start(a)) != 0)
+        return tio_end(rc, rc == 3 ? "CPU-UNAVAILABLE" : "PREPARE-FAILED");
+    for (i = 0; i < g_sec_count; i++) { /* read by each core only after GO */
+        struct crit_args *s = &g_sec[i];
+
+        s->flags = a->flags;
+        s->exp_ttbr0 = a->exp_ttbr0;
+        s->exp_ttbcr = a->exp_ttbcr;
+        s->new_ttbr0 = a->new_ttbr0;
+        s->tramp3_entry = a->tramp3_entry;
+        s->ow_param = tramp_pa + OW_PARAM_OFFSET + (i + 1) * OW_PARAM_STRIDE;
+        s->park_va = (uint32_t)(uintptr_t)(park + sec_slot(i) / 4);
+        s->park_ret = park_ret;
+    }
+#else
     if ((rc = t1_start()) != 0)
         return tio_end(rc, rc == 3 ? "CPU1-UNAVAILABLE" : "PREPARE-FAILED");
+#endif
     if (tz || zb) {
         /* 2.8 (3) once more, as late as a system call may come: T1 is READY (still in QNX, about to
          * be parked, not yet in the stub), the next line is ENTER. One line of output: T1 waits
@@ -3257,6 +3363,9 @@ static int cmd_handoff(const char *path, uint32_t pmem_base, uint32_t park_base,
                 tz_diff != 0 ? "the park page did not take the block" : "OK");
         if (look != 0 || live != g_tzx.counter || left_rc != 0 || tz_diff != 0) {
             a->t0_cmd = CMD_ABORT; /* T1 leaves its wait and ends; nothing was masked */
+#if DEV_CPUS > 2
+            sec_abort(g_sec_count);
+#endif
             ow_stage(words, OWS_REFUSED);
             if (zb && tz_diff != 0)
                 zb_wipe(park);
@@ -3314,6 +3423,9 @@ static int cmd_handoff(const char *path, uint32_t pmem_base, uint32_t park_base,
                             TBL_DIFF_MAX, &listed);
     if (place == TBL_PLACE_CONFLICT || bad_words != 0) {
         a->t0_cmd = CMD_ABORT;
+#if DEV_CPUS > 2
+        sec_abort(g_sec_count);
+#endif
         ow_stage(words, OWS_REFUSED);
         ow_reopen_log();
         if (zb && !rehearse)
@@ -3329,7 +3441,11 @@ static int cmd_handoff(const char *path, uint32_t pmem_base, uint32_t park_base,
     if (kpss)
         wdt_pet(kpss);
     ow_stage(words, OWS_LAST_C);
+#if DEV_CPUS > 2
+    rc = crit_handoff_n_real(a);
+#else
     rc = crit_handoff_real(a);
+#endif
 
     /* Only a rehearsal, or a run that backed out before CMD_COMMIT, gets here. */
     stamp(&after);
@@ -3353,6 +3469,12 @@ static int cmd_handoff(const char *path, uint32_t pmem_base, uint32_t park_base,
         (unsigned long)a->probe_ident, (unsigned long)a->sctlr_before, (unsigned long)a->sctlr_offval,
         (unsigned long)a->sctlr_read_off, (unsigned long)a->sctlr_after, t1_name(a->t1_seen),
         (unsigned long)a->poll_left);
+#if DEV_CPUS > 2
+    bad += sec_finish(rc);
+    sec_to_main(a);
+    if (a->sec_failed != 0xFFFFFFFFu)
+        out("LOADER handoff the core that did not answer: cpu%lu\n", (unsigned long)a->sec_failed + 1);
+#endif
     (void)park_read(park, &pw);
     out("LOADER handoff cpu1 stub: t0 saw state=0x%08lx(%s) wait_left=%lu of %lu; park page now "
         "state=0x%08lx(%s) looks=%lu release=0x%08lx taken=0x%08lx sctlr_in_stub=0x%08lx mpidr=0x%08lx; "
@@ -3362,11 +3484,23 @@ static int cmd_handoff(const char *path, uint32_t pmem_base, uint32_t park_base,
         (unsigned long)pw.loops, (unsigned long)pw.release, (unsigned long)pw.taken, (unsigned long)pw.sctlr,
         (unsigned long)pw.mpidr, t1_name(a->t1_back_seen), (unsigned long)a->back_left,
         (unsigned long)a->back_iters);
+#if DEV_CPUS > 2
+    /* As on the Classic, decided after the join: any core still out is lost. */
+    for (i = 0, cpu1_lost = 0; i < g_sec_count; i++) {
+        t1_now = g_sec[i].t1_state;
+        if ((rc == CRIT_E_NOBACK || rc == CRIT_E_NOSTUB) &&
+            (t1_now == T1_READY || t1_now == T1_PARKED || t1_now == T1_IDLE || t1_now == T1_BACK)) {
+            out("LOADER handoff cpu%lu did not come back (state %s)\n", (unsigned long)i + 1, t1_name(t1_now));
+            cpu1_lost = 1;
+        }
+    }
+#else
     bad += t1_finish(rc);
     /* Decided after the join, not from a glance at t1_state: a CPU1 that is only late is not lost. */
     t1_now = a->t1_state;
     cpu1_lost = (rc == CRIT_E_NOBACK || rc == CRIT_E_NOSTUB) &&
                 (t1_now == T1_READY || t1_now == T1_PARKED || t1_now == T1_IDLE || t1_now == T1_BACK);
+#endif
     if (cpu1_lost) {
         out("LOADER handoff CPU1 DID NOT COME BACK from the park path (rc=%s): t1 is not joined. That core "
             "is masked outside QNX and this boot is not usable for another run: hold the power key for 15 "
@@ -3440,6 +3574,39 @@ static int cmd_handoff(const char *path, uint32_t pmem_base, uint32_t park_base,
         out("LOADER FAIL CPU1's TTBR0/TTBCR/SCTLR were not switched and restored as expected\n");
         bad++;
     }
+#if DEV_CPUS > 2
+    for (i = 1; i < g_sec_count; i++) { /* the others, as CPU1 above, each in its own slot */
+        const struct crit_args *s = &g_sec[i];
+        struct park_words sw;
+
+        (void)park_read(park + sec_slot(i) / 4, &sw);
+        out("LOADER handoff cpu%lu stub: t0 saw state=0x%08lx(%s); slot +0x%x now state=0x%08lx(%s) looks=%lu "
+            "taken=0x%08lx sctlr_in_stub=0x%08lx mpidr=0x%08lx; t0 saw t1=%s after the release; crumb=0x%02lx\n",
+            (unsigned long)i + 1, (unsigned long)s->park_seen, park_state_name(s->park_seen), (unsigned)sec_slot(i),
+            (unsigned long)sw.state, park_state_name(sw.state), (unsigned long)sw.loops, (unsigned long)sw.taken,
+            (unsigned long)sw.sctlr, (unsigned long)sw.mpidr, t1_name(s->t1_back_seen), (unsigned long)s->t1_crumb);
+        if (s->park_seen != OWK_PARKED || s->t1_back_seen != T1_BACK || sw.state != OWK_RELEASED ||
+            sw.taken != park_ret || sw.release != park_ret || sw.magic != OWK_MAGIC_VALUE || sw.loops == 0) {
+            out("LOADER FAIL cpu%lu: T0 did not see it in its stub and back, or its slot does not say RELEASED\n",
+                (unsigned long)i + 1);
+            bad++;
+        }
+        if ((sw.sctlr & 5u) != 0 || (sw.sctlr | 5u) != (s->t1_sctlr_before | 5u) || (sw.mpidr & 0xFFu) != i + 1) {
+            out("LOADER FAIL the stub of slot +0x%x did not run on cpu%lu with SCTLR.M and SCTLR.C both 0\n",
+                (unsigned)sec_slot(i), (unsigned long)i + 1);
+            bad++;
+        }
+        if (s->t1_ttbr0_seen != a->exp_ttbr0 || s->t1_ttbr0_after != a->exp_ttbr0 ||
+            s->t1_ttbcr_seen != a->exp_ttbcr || s->t1_ttbcr_after != a->exp_ttbcr ||
+            s->t1_sctlr_after != s->t1_sctlr_before || !(s->t1_sctlr_before & 1u) ||
+            s->t1_probe_ident != first_word3 ||
+            s->t1_crumb != (T1CR_TABLE | T1CR_TRAMP_IN | T1CR_M_BACK | T1CR_BACK | T1CR_RESTORED)) {
+            out("LOADER FAIL cpu%lu's TTBR0/TTBCR/SCTLR were not switched and restored as expected\n",
+                (unsigned long)i + 1);
+            bad++;
+        }
+    }
+#endif
     out("LOADER handoff cpu1 stub looks=%lu in mode=%s (wfe: a small number means the core slept and "
         "`sev` woke it; poll: about one per millisecond in the stub)\n",
         (unsigned long)pw.loops, mode_name);

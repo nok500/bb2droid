@@ -139,7 +139,20 @@ repository: it describes one handset. Publish only the layout facts that hold fo
    and data cache off and on, and the blob and table read back unchanged. The masked section took
    335 µs on the MPM count; QNX carried on. A real run was then refused on four cores until the
    PMIC watchdogs were understood; it now needs `--pmic-wdogs-paused` (stage 5 and "Decisions").
-9. **The memory banks given to Linux** (`LINUX_BANKS`): decided, not measured. The first
+9. **The first real handoff** (stage 3): run, with the Passport build of `047947e` and a `hold`
+   blob (three pets a second apart, then none), after `pmic-wdpause off` returned `PAUSED`. The
+   loader parked CPU1, CPU2 and CPU3 and entered the blob; QNX stopped. The phone reset by
+   itself and BB10 came back about two minutes later, with both PMIC watchdogs on again. BB10's
+   reset history (`/dev/shmem/reset_info.txt`) shows two resets a second apart: the first
+   "trustzone initiated" by `err_fatal__krait_wd` (the AP watchdog's bark, handled by TrustZone),
+   the second requested by BB10's own `reset-cause` early in the next boot, "hard reset
+   following soft reset". The hard reset does not keep RAM: the trace object was not exported,
+   neither were BB10's own preserved objects, and the word page and even the loader's stage
+   words read as decayed RAM (`0xFF` with scattered bits clear). So on this phone a watchdog
+   reset does not bring the trace back, and whether the payload ran is not proven: the reset
+   came about 33 s after entry, which fits three pets and a 25 s bark better than none, but
+   TrustZone's handling and the log's clock make that a hint, not a measurement.
+10. **The memory banks given to Linux** (`LINUX_BANKS`): decided, not measured. The first
    kernels get the high bank, `0x80000000`–`0xDFFFFFFF` (see "Decisions").
 
 Do not run a tool built for the Classic on a Passport. `physmem-read` and `register-dump` read

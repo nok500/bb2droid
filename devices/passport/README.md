@@ -190,6 +190,23 @@ repository: it describes one handset. Publish only the layout facts that hold fo
    55 s reset the phone; holds of 85 s and 145 s switch it off, and BB10 at least once blames the
    thermal watchdog. Either clearing `0x86B` bit 7 does not stop that watchdog's bite, or
    something else powers the phone off between about 55 s and 85 s after entry. Not yet known.
+   Why, read from the stock watchdog program (not tried on the phone): the watchdog it calls
+   AFP, TFT or "thermal" has two separate enable bits. Its timer lives in the block at `0x1600`
+   (type 2, subtype 7: by Qualcomm's numbering the MISC block of the switch-mode charger, and
+   the program's library calls are `pm_smbc_*_tft_wdog`): `0x1645` holds the bark code in bits
+   1:0 (30, 60, 90, 120 s), the bite code in bits 3:2 (+2, +4 s...) and **the timer's enable in
+   bit 7**, written behind the unlock `0x16D0` = `0xA5`. `0x86B` bit 7, the bit `-d 6` clears,
+   is in the power-on block, next to `0x86A` (`pon_afp_reset_ctl` = 4 in BB10's boot report); by
+   the layout of the Linux `qpnp-power-on` driver that pair is the AFP reset's type and its
+   enable, and type 4 is a shutdown. So the pause leaves the timer itself running (`0x1645`
+   reads `0x87` after it), and the stock daemon, which pets every 50 s, last petted it 0 to 50 s
+   before entry: it expires 72 to 122 s after entry. That fits every run: the resets at 25 s
+   and 55 s came first; the hold that would bark at 85 s was cut off by it, and so was the
+   two-minute one, each a power-off; BB10 named the cause "TFT watchdog". Why it still powers
+   the phone off with `0x86B` bit 7 clear is not known (another path from the charger block,
+   or the PMIC's own handling). For now a handoff has 72 s, counted from entry, before the
+   phone switches off; stopping the timer needs a PMIC write (`0x1645` bit 7 behind
+   `0x16D0`), which no tool here makes.
 10. **The memory banks given to Linux** (`LINUX_BANKS`): decided, not measured. The first
    kernels get the high bank, `0x80000000`–`0xDFFFFFFF` (see "Decisions").
 

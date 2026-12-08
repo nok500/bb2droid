@@ -79,7 +79,9 @@ Linux) PLATFORM=linux ;;
 esac
 
 # The BB10 shell has no printf and its echo interprets backslashes; busybox sh has no print.
-if (print -r - x) > /dev/null 2>&1; then
+# A shell without a built-in print may find a program of that name instead (mailcap's, on a
+# Debian computer), which waits for input: given none, it fails at once.
+if (print -r - x) < /dev/null > /dev/null 2>&1; then
 	say() { print -r - "$*"; }
 else
 	say() { echo "$*"; }

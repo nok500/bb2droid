@@ -110,7 +110,10 @@ repository: it describes one handset. Publish only the layout facts that hold fo
      status 1, the number of bytes read, which is what the stock client takes for success.
    - `tools/pmic-wdpause` does the pause and the restore for the stage 3 handoffs (`off`:
      `-d 6`, then both enable bits must read 0, or both are switched back on; `on`: `-e 6`, then
-     both must read 1). Tested on the computer only.
+     both must read 1). On the phone (2026-12-08, as root after `pathtrust`): `off` returned
+     `PAUSED` with `0x857` and `0x86B` both `0x00`, and `on` returned `RESTORED` with both back
+     at `0x80`; the timers stayed as they were. `-e 6` returned at once, so this phone takes
+     the program's SPMI path, as read from the program. The stock daemon kept running.
 6. **The loader's clock and masked section**: done, with the Passport build of the loader
    (`DEVICE=passport bb10/loader/build.sh`), run as root from a folder under `/var/rootdata` after
    `pathtrust`. `handoff-loader info` sees four cores, measures the MPM counter from CPU0 and CPU1

@@ -23,7 +23,8 @@ stays on: the payload pets it.
 The registers decide, never the watchdog program's exit code. On a phone that the program does
 not treat as its SPMI family, `-d` writes the Classic's SSBI registers instead and leaves these
 two on, and `-e` starts a second watchdog daemon that does not return; the tool handles both.
-That the Passport is in the SPMI family is read from the program, not yet seen on the phone.
+On the Passport `off` and `on` were run on the phone on 2026-12-08: both watchdogs paused and
+came back, and `-e 6` returned at once, so it is in the SPMI family.
 
 The only commands it runs are `physmem-read pmicwd` and `watchdog -d 6` / `-e 6`. It writes
 only a temporary file under `$TMPDIR` (default `/tmp`), removed before it ends.

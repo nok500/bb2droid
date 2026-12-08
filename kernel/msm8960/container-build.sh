@@ -79,13 +79,15 @@ if [ -e "$K/.config" ] || [ -d "$K/include/config" ]; then
     echo "!! Run 'make -C /src/kernel mrproper' in the volume, then build again." >&2
     exit 1
 fi
-# First-stage initramfs (named by CONFIG_INITRAMFS_SOURCE of q20_defconfig).
-if [ -f /tool/initramfs/q20-init.c ]; then
+# First-stage initramfs (named by CONFIG_INITRAMFS_SOURCE of q20_defconfig). Its source is
+# /tool/initramfs/$INIT_SRC: q20-init.c here, passport-init.c for kernel/msm8974.
+INIT_SRC=${INIT_SRC:-q20-init.c}
+if [ -f "/tool/initramfs/$INIT_SRC" ]; then
     I=/src/q20-initramfs
     mkdir -p "$I"
     ${CROSS_COMPILE}gcc -march=armv7-a -marm -Os -ffreestanding -fno-stack-protector \
         -fno-asynchronous-unwind-tables -Wall -Wextra -Werror -nostdlib -static \
-        -Wl,--build-id=none -o "$I/init.new" /tool/initramfs/q20-init.c
+        -Wl,--build-id=none -o "$I/init.new" "/tool/initramfs/$INIT_SRC"
     # gen_init_cpio records each file's mtime.  A time that changes with every build
     # would change the kernel image, so it is pinned to the time of the base commit.
     # make then cannot notice a content change by the time, so the generated cpio is
@@ -239,6 +241,10 @@ make O="$O" -j"$JOBS" $TARGETS
 
 echo "== results"
 cp "$O/arch/arm/boot/zImage" /out/zImage
+# With an appended device tree (CONFIG_BUILD_ARM_APPENDED_DTB_IMAGE, kernel/msm8974) the image
+# the payload starts is zImage-dtb.
+rm -f /out/zImage-dtb
+if [ -f "$O/arch/arm/boot/zImage-dtb" ]; then cp "$O/arch/arm/boot/zImage-dtb" /out/zImage-dtb; fi
 cp "$O/vmlinux" /out/vmlinux
 if [ -f /src/q20-initramfs/init ]; then cp /src/q20-initramfs/init /out/q20-init; fi
 if [ -n "${TEST_INITRAMFS:-}" ]; then cp "$TEST_INITRAMFS/initramfs.list" /out/test-initramfs.list; fi
@@ -261,6 +267,10 @@ fi
     echo "gcc=$(${CROSS_COMPILE}gcc -dumpversion)"
     echo "zImage_size=$(stat -c %s /out/zImage)"
     echo "zImage_sha256=$(sha256sum /out/zImage | cut -d' ' -f1)"
+    if [ -f /out/zImage-dtb ]; then
+        echo "zImage_dtb_size=$(stat -c %s /out/zImage-dtb)"
+        echo "zImage_dtb_sha256=$(sha256sum /out/zImage-dtb | cut -d' ' -f1)"
+    fi
     # text data bss dec hex (without the file name, which holds the build directory)
     echo "vmlinux_size=$(${CROSS_COMPILE}size "$O/vmlinux" | awk 'NR == 2 { print $1, $2, $3, $4, $5 }')"
     # Layout of the decompressor and of the kernel proper (used by the loader)

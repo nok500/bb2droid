@@ -16,7 +16,10 @@
 #   operator's word that both PMIC watchdogs are paused), on four cores online or two, and with
 #   it "jumps" with every other core parked in its slot (on two, CPU1 alone, through the same
 #   code). The option is refused with --check, --dry and other commands. A core that does not
-#   reach its stub or does not come back is named.
+#   reach its stub or does not come back is named;
+# - a kernel bundle (made here by make-atags.py, make-payload.py and pack-bundle.py with a stand-in
+#   zImage) passes when its zImage has no breadcrumb block and its ATAG list no q20_ramcon=, and
+#   goes as far as the jump; with either it is refused.
 # The shim reserves the trace object and the park page first in the profile's free tail
 # (0xd15000, 0xd95000), as `pmem-object reserve` does on the phone; check-msm8974.c covers the
 # header and mapping checks with a Passport blob in more detail.
@@ -160,6 +163,50 @@ else
     fail=$((fail + 1))
     echo "FAIL jump :: handoff-loader --pmic-wdogs-paused $H"
     grep '^SHIM JUMP\|^LOADER handoff num_cpu\|RESULT' "$out" | tail -8
+fi
+
+# kernel bundles: a stand-in zImage (the magic, nothing else) and an ATAG list for the Passport
+mkbundle() { # <name> <zImage: plain|crumb> <command line>; make-atags.py --force lets the wrong ones through
+    local name=$1 kind=$2 cmd=$3
+    python3 -I - "$work/$name.zimage" "$kind" <<'PY' || return 1
+import struct, sys
+z = bytearray(0x400)
+struct.pack_into("<I", z, 0x24, 0x016F2818)
+if sys.argv[2] == "crumb":                      # the Q20 breadcrumb block, pointing at the object + 0x1000
+    struct.pack_into("<4I", z, 0x30, 0x42303251, 0x200, 0, 0)
+    struct.pack_into("<3I", z, 0x200, 0x50303251, 0xD16000, ~0xD16000 & 0xFFFFFFFF)
+open(sys.argv[1], "wb").write(z)
+PY
+    DEVICE=$device python3 -I "$root/kernel/msm8960/make-atags.py" build --cmdline "$cmd" --kernel-end 0x81421b98 \
+        --zimage 0x80008000 --zimage-file "$work/$name.zimage" -o "$work/$name.atags" -q --force > /dev/null 2>&1 &&
+    DEVICE=$device python3 -I "$root/bb10/payload/make-payload.py" build --preset kernel --pmem-base 0xd15000 \
+        --template "$template" --seg "0x80008000:$work/$name.zimage" --seg "0x81E00000:$work/$name.atags" \
+        -o "$work/$name.blob" > /dev/null 2>&1 &&
+    python3 -I "$src/pack-bundle.py" build -o "$work/$name.bundle" "$work/$name.blob" "$work/$name.zimage" \
+        "$work/$name.atags" > /dev/null 2>&1
+}
+mkbundle k-good plain "ignore_loglevel passport_handoff_wdog.init_s=60" &&
+    mkbundle k-crumb crumb "ignore_loglevel" &&
+    mkbundle k-ramcon plain "ignore_loglevel q20_ramcon=0x40000@0xd55000" ||
+    { echo "flow-msm8974: could not make the kernel bundles"; exit 1; }
+KH="handoff --pmem-base d15000 --park-base d95000 --blob"
+t 0 HANDOFF-CHECK-OK 'handoff linux zImage=segment 0 \(rc -2, want -2: no breadcrumb block\); atags=segment 1 \(rc -3, want -3: a command line without q20_ramcon=\): OK' 'REFUSED' $F -- --check $KH "$work/k-good.bundle"
+t 0 HANDOFF-CHECK-OK 'payload then copies 2 segments and enters 0x80008000' - $F -- --check $KH "$work/k-good.bundle"
+t 3 REFUSED-KERNEL-ADDRESSES 'zImage=segment 0 \(rc 0, want -2.*: BREADCRUMB-ADDRESS' 'ENTER|map-rw' $F -- --check $KH "$work/k-crumb.bundle"
+t 3 REFUSED-KERNEL-ADDRESSES 'atags=segment 1 \(rc 0, want -3.*: RAMCON-ADDRESS' 'ENTER|map-rw' $F -- --check $KH "$work/k-ramcon.bundle"
+t 3 REFUSED-KERNEL-ADDRESSES 'BREADCRUMB-ADDRESS' 'ENTER' $F -- --pmic-wdogs-paused $KH "$work/k-crumb.bundle"
+t 0 HANDOFF-DRY-OK 'BACK handoff rehearsal rc=0' 'FAIL|REFUSED' $F -- --dry $KH "$work/k-good.bundle"
+# a real run with the good bundle goes as far as the jump, every other core parked
+env $F "$bin" --pmic-wdogs-paused $KH "$work/k-good.bundle" > "$out" 2>&1
+if [[ $? == 0 ]] && ! grep -q '^LOADER RESULT' "$out" &&
+    grep -Eq '^SHIM JUMP pc=0x[0-9a-f]+ cpu=0 sctlr=0x10c57878 cpsr=0x600001df t1=PARKED t0_cmd=4 wdt_rst_written=1$' "$out" &&
+    grep -Eq '^SHIM JUMP cpu3 stub slot=\+0xc00 state=PARKED mpidr=0x80000003 release=0x00000000$' "$out"; then
+    pass=$((pass + 1))
+    echo "ok   jump :: handoff-loader --pmic-wdogs-paused $KH k-good.bundle"
+else
+    fail=$((fail + 1))
+    echo "FAIL jump :: handoff-loader --pmic-wdogs-paused $KH k-good.bundle"
+    grep '^SHIM JUMP\|linux\|RESULT' "$out" | tail -8
 fi
 
 echo "flow-msm8974: $pass passed, $fail failed"

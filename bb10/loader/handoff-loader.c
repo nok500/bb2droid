@@ -3031,12 +3031,19 @@ static int cmd_handoff(const char *path, uint32_t pmem_base, uint32_t park_base,
         e = zi >= nseg ? OW_E_ZIMAGE : ai >= nseg ? OW_E_ATAGS :
             ow_check_linux(b.va + offset + src_off[zi], ow_seg(g_blob, zi, OWH_SEG_LEN),
                            b.va + offset + src_off[ai], ow_seg(g_blob, ai, OWH_SEG_LEN), pmem_base, pmem_len);
+#if defined(DEV_SOC_MSM8974)
+        /* rc -2: no breadcrumb block, -3: no q20_ramcon= word; the only results let through */
+        out("LOADER handoff linux zImage=segment %ld (rc %d, want -2: no breadcrumb block); atags=segment "
+            "%ld (rc %d, want -3: a command line without q20_ramcon=): %s\n",
+            zi < nseg ? (long)zi : -1L, zrc, ai < nseg ? (long)ai : -1L, arc, ow_err_name(e));
+#else
         out("LOADER handoff linux zImage=segment %ld (rc %d) breadcrumb page=0x%08lx want object+0x1000="
             "0x%08lx; atags=segment %ld (rc %d) q20_ramcon=0x%lx@0x%08lx want object+0x40000=0x%08lx "
             "within object size 0x%lx: %s\n",
             zi < nseg ? (long)zi : -1L, zrc, (unsigned long)page, (unsigned long)(pmem_base + OWM_KERNEL_PAGE),
             ai < nseg ? (long)ai : -1L, arc, (unsigned long)ram_size, (unsigned long)ram_addr,
             (unsigned long)(pmem_base + OWM_RAMCON), (unsigned long)pmem_len, ow_err_name(e));
+#endif
         if (e != OW_OK)
             return tio_end(3, "REFUSED-KERNEL-ADDRESSES");
         { /* q20_park= and ATAG_INITRD2 of the same list */

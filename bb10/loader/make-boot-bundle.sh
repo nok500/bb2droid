@@ -11,12 +11,15 @@
 #                  `pmem-object reserve bb2droid_trace 80000` printed
 #     [run-id]     a run id, new for every run. Default: the host time, 0x<month day hour minute>
 #   Environment (all optional):
+#     DEVICE=<name>              the device (default classic): devices/<name>. With an MSM8974 profile
+#                                (the Passport) see "On an MSM8974" below
 #     BB2DROID_BUNDLE_KERNEL=<folder>     kernel build output: zImage, build-info.txt, kernel.config
 #                                (default kernel/msm8960/out/q20_android_defconfig, the configuration
 #                                that runs Android: see kernel/msm8960/README.md)
 #     BB2DROID_BUNDLE_CONFIG=<json>        boot configuration for make-atags.py
-#                                (default devices/classic/boot/default.json; development.json next to
-#                                it adds the unauthenticated USB root shell, see the README there)
+#                                (default devices/<name>/boot/default.json; for the Classic
+#                                development.json next to it adds the unauthenticated USB root shell,
+#                                see the README there)
 #     BB2DROID_BUNDLE_WORK=<folder>       where everything is written (default bb10/loader/out/work/bundle)
 #     BB2DROID_BUNDLE_RAMDISK=<file>       ramdisk (gzip cpio), carried as the third segment. make-atags.py
 #                                gets --initrd <address> --initrd-file <file> and writes
@@ -42,6 +45,13 @@
 #   3 make-payload.py build --preset kernel --seg 0x92000000:zImage --seg 0x90000100:atags [--seg <address>:ramdisk]
 #                              (the blob: the header lists the segments)
 #   4 pack-bundle.py build       blob + segment bytes = the boot bundle
+# On an MSM8974 (DEVICE=passport): the kernel is kernel/msm8974/out/passport_handoff_defconfig,
+#   and the bundle carries its zImage-dtb unchanged (the copy is still named zImage.patched): that
+#   kernel keeps no breadcrumb page and no RAM console, so step 1 is left out and make-atags.py gets
+#   no --trace-object. The zImage goes to 0x80008000 and the ATAG list to 0x81E00000, where the
+#   payload's kernel preset jumps and points r2; the boot configuration must say the same.
+#   BB2DROID_BUNDLE_PARK and a ramdisk are refused: that kernel reads no q20_park= and carries its
+#   /init built in.
 # Output: $BB2DROID_BUNDLE_WORK/boot.bundle, and next to it zImage.patched, atags.bin, atags.txt,
 #   boot.blob, boot.blob.txt. Success: the line "BUNDLE OK cksum=<sum>:<size> ...".
 # Next: upload it (push-blob.sh, or the installer of the boot chooser).
@@ -56,21 +66,51 @@ C=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$C/../.." && pwd)
 T=$ROOT/kernel/msm8960
 H=$ROOT/bb10/payload
-K=${BB2DROID_BUNDLE_KERNEL:-$T/out/q20_android_defconfig}
-A=${BB2DROID_BUNDLE_CONFIG:-$ROOT/devices/classic/boot/default.json}
+DEVICE=${DEVICE:-classic}
+export DEVICE
+P=$ROOT/devices/$DEVICE/bb10/device-profile.h
+[ -f "$P" ] || die "$P does not exist (DEVICE=$DEVICE)"
+if grep -q '^#define DEV_SOC_MSM8974 1$' "$P"; then
+	SOC=msm8974
+	K=${BB2DROID_BUNDLE_KERNEL:-$ROOT/kernel/msm8974/out/passport_handoff_defconfig}
+	Z=zImage-dtb
+	ZA=0x80008000
+	AA=0x81E00000
+	[ -z "${BB2DROID_BUNDLE_PARK:-}" ] || die "BB2DROID_BUNDLE_PARK: the kernel of kernel/msm8974 reads no q20_park= (DEVICE=$DEVICE)"
+	[ -z "${BB2DROID_BUNDLE_RAMDISK:-}${BB2DROID_BUNDLE_RAMDISK_ADDR:-}" ] ||
+		die "BB2DROID_BUNDLE_RAMDISK: the kernel of kernel/msm8974 carries its /init built in (DEVICE=$DEVICE)"
+else
+	SOC=msm8960
+	K=${BB2DROID_BUNDLE_KERNEL:-$T/out/q20_android_defconfig}
+	Z=zImage
+	ZA=0x92000000
+	AA=0x90000100
+fi
+A=${BB2DROID_BUNDLE_CONFIG:-$ROOT/devices/$DEVICE/boot/default.json}
 W=${BB2DROID_BUNDLE_WORK:-$C/out/work/bundle}
 
-for f in "$H/make-payload.py" "$T/patch-crumb-addr.py" "$T/make-atags.py" "$K/zImage" "$K/build-info.txt" "$K/kernel.config" "$A"; do
+for f in "$H/make-payload.py" "$T/patch-crumb-addr.py" "$T/make-atags.py" "$K/$Z" "$K/build-info.txt" "$K/kernel.config" "$A"; do
 	[ -f "$f" ] || die "$f does not exist"
 done
 mkdir -p "$W"
-echo "BUNDLE kernel $K/zImage sha256=$(shasum -a 256 "$K/zImage" | awk '{print $1}')"
+echo "BUNDLE kernel $K/$Z sha256=$(shasum -a 256 "$K/$Z" | awk '{print $1}')"
 
-python3 -I "$T/patch-crumb-addr.py" set "$K/zImage" --object "$PA" -o "$W/zImage.patched" \
-	--build-info "$K/build-info.txt" > "$W/patch-crumb.txt" || die "patch-crumb-addr.py failed ($W/patch-crumb.txt)"
-# The ramdisk and q20_park= go to make-atags.py as arguments (the boot configuration file is not edited)
-set -- -c "$A" --build-info "$K/build-info.txt" --kernel-config "$K/kernel.config" \
-	--trace-object "$PA" --zimage-file "$W/zImage.patched" -o "$W/atags.bin" --dump "$W/atags.txt"
+if [ $SOC = msm8974 ]; then
+	# The places the payload's kernel preset uses must be the boot configuration's
+	python3 -I -c 'import json, sys
+c = json.load(open(sys.argv[1], encoding="utf-8"))
+ok = int(str(c.get("zimage", "0")).split(",")[0], 0) == int(sys.argv[2], 0) and int(str(c.get("load_addr", "0")), 0) == int(sys.argv[3], 0)
+sys.exit(0 if ok else 1)' "$A" "$ZA" "$AA" || die "$A: zimage must be $ZA and load_addr $AA (the payload's kernel preset)"
+	cp "$K/$Z" "$W/zImage.patched"
+	set -- -c "$A" --build-info "$K/build-info.txt" --kernel-config "$K/kernel.config" \
+		--zimage-file "$W/zImage.patched" -o "$W/atags.bin" --dump "$W/atags.txt"
+else
+	python3 -I "$T/patch-crumb-addr.py" set "$K/zImage" --object "$PA" -o "$W/zImage.patched" \
+		--build-info "$K/build-info.txt" > "$W/patch-crumb.txt" || die "patch-crumb-addr.py failed ($W/patch-crumb.txt)"
+	# The ramdisk and q20_park= go to make-atags.py as arguments (the boot configuration file is not edited)
+	set -- -c "$A" --build-info "$K/build-info.txt" --kernel-config "$K/kernel.config" \
+		--trace-object "$PA" --zimage-file "$W/zImage.patched" -o "$W/atags.bin" --dump "$W/atags.txt"
+fi
 if [ -n "${BB2DROID_BUNDLE_RAMDISK:-}" ]; then
 	[ -f "$BB2DROID_BUNDLE_RAMDISK" ] || die "BB2DROID_BUNDLE_RAMDISK=$BB2DROID_BUNDLE_RAMDISK does not exist"
 	IA=${BB2DROID_BUNDLE_RAMDISK_ADDR:-$(python3 -I -c 'import json, sys
@@ -108,7 +148,7 @@ if grep -q 'ATAG_INITRD2' "$W/atags.txt"; then
 	IFILE=${IFILE%%  (*}
 	[ -f "$IFILE" ] || die "the ramdisk $IFILE does not exist"
 fi
-set -- --seg "0x92000000:$W/zImage.patched" --seg "0x90000100:$W/atags.bin"
+set -- --seg "$ZA:$W/zImage.patched" --seg "$AA:$W/atags.bin"
 [ -z "$IADDR" ] || set -- "$@" --seg "$IADDR:$IFILE"
 python3 -I "$H/make-payload.py" build --preset kernel --pmem-base "$PA" --run-id "$ID" "$@" \
 	-o "$W/boot.blob" > "$W/boot.blob.txt" \
@@ -124,8 +164,12 @@ else
 	echo "BUNDLE initrd none (two segments)"
 fi
 # from the ATAG_CMDLINE line of the dump (its hex lines cut words at 16 bytes)
-pw=$(grep 'ATAG_CMDLINE' "$W/atags.txt" | grep -o 'q20_park=[^ "]*' | tail -1 || true)
-echo "BUNDLE cmdline ${pw:-no q20_park= (the kernel is not told where the park page and the Q20Z block are; set BB2DROID_BUNDLE_PARK)}"
+if [ $SOC = msm8974 ]; then
+	echo "BUNDLE cmdline $(grep 'ATAG_CMDLINE' "$W/atags.txt" | sed 's/.*words  //')"
+else
+	pw=$(grep 'ATAG_CMDLINE' "$W/atags.txt" | grep -o 'q20_park=[^ "]*' | tail -1 || true)
+	echo "BUNDLE cmdline ${pw:-no q20_park= (the kernel is not told where the park page and the Q20Z block are; set BB2DROID_BUNDLE_PARK)}"
+fi
 grep -E '^(flags|hold|final|timeline)' "$W/boot.blob.txt" || true
 sum=$(cksum < "$W/boot.bundle" | awk '{print $1 ":" $2}')
 echo "BUNDLE OK cksum=$sum pmem-base=$PA run-id=$ID sha256=$(shasum -a 256 "$W/boot.bundle" | awk '{print $1}') $W/boot.bundle ($(date '+%Y-%m-%d %H:%M:%S %Z'))"

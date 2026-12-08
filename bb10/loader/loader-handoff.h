@@ -178,10 +178,13 @@ enum ow_err {
     OW_E_BUNDLE_LEN, /* the file is not the blob followed by exactly the segments' bytes */
     OW_E_SEG_SUM,    /* a segment's bytes do not have the checksum of the header */
     OW_E_SEG_SRC,    /* table, trampoline, blob or a source would lie on a destination or a trace */
-    OW_E_ZIMAGE,     /* the entry segment is not a zImage with the Q20 breadcrumb address block */
-    OW_E_CRUMB_ADDR, /* the zImage's breadcrumb page is not object + 0x1000 */
+    OW_E_ZIMAGE,     /* the entry segment is not a zImage with the Q20 breadcrumb address block
+                        (MSM8974: not a zImage) */
+    OW_E_CRUMB_ADDR, /* the zImage's breadcrumb page is not object + 0x1000 (MSM8974: it has a
+                        breadcrumb block) */
     OW_E_ATAGS,      /* the segment at r2 is not an ATAG list with a command line */
-    OW_E_RAMCON,     /* q20_ramcon= missing, malformed or not <size>@object+0x40000 inside the object */
+    OW_E_RAMCON,     /* q20_ramcon= missing, malformed or not <size>@object+0x40000 inside the object
+                        (MSM8974: present at all) */
     OW_E_PARK,       /* park page not page aligned, outside the preservedmem tail, on the bb2droid_trace object,
                         in a deny range, on the ring or on a segment destination */
     OW_E_PARK_LINUX, /* park page inside a memory bank of the ATAG list (or the list is unreadable) */
@@ -560,6 +563,36 @@ static inline int ow_atags_ramcon(const volatile unsigned char *a, uint32_t len,
     return result;
 }
 
+#if defined(DEV_SOC_MSM8974)
+/* Checks of a kernel boot on the bytes the loader placed, on the MSM8974: the segment the payload
+ * jumps to is a zImage without the Q20 breadcrumb block, and the segment r2 points to is an ATAG
+ * list with a command line and without a q20_ramcon= word. The Passport's kernel keeps neither a
+ * breadcrumb page nor a RAM console: it is given the high bank alone and writes nothing into
+ * preserved memory, which BB10's hard reset after every run wipes anyway. A block or a word of
+ * that kind means a kernel or a list made for another kernel, which would write there, so either
+ * is refused (devices/passport/README.md, "Decisions"). The object's arguments are kept for the
+ * caller's sake and not read. */
+static inline enum ow_err ow_check_linux(const volatile unsigned char *zimage, uint32_t zimage_len,
+                                         const volatile unsigned char *atags, uint32_t atags_len,
+                                         uint32_t pmem_base, uint32_t pmem_len)
+{
+    uint32_t page = 0, size = 0, addr = 0;
+    int rc = ow_zimage_crumb(zimage, zimage_len, &page);
+
+    (void)pmem_base;
+    (void)pmem_len;
+    if (rc == -1)
+        return OW_E_ZIMAGE;
+    if (rc != -2)
+        return OW_E_CRUMB_ADDR;
+    rc = ow_atags_ramcon(atags, atags_len, &size, &addr);
+    if (rc == -1 || rc == -2)
+        return OW_E_ATAGS;
+    if (rc != -3)
+        return OW_E_RAMCON;
+    return OW_OK;
+}
+#else
 /* Checks of a kernel boot on the bytes the loader placed: the segment the payload jumps
  * to is a zImage whose breadcrumb page is object + 0x1000, and the segment r2 points to is an
  * ATAG list whose q20_ramcon= lies at object + 0x40000 inside the object. zimage/atags = the
@@ -583,6 +616,7 @@ static inline enum ow_err ow_check_linux(const volatile unsigned char *zimage, u
         return OW_E_RAMCON;
     return OW_OK;
 }
+#endif
 
 /* The object given with --pmem-base is page aligned and inside the free tail of preservedmem. */
 static inline int ow_pmem_ok(uint32_t base, uint32_t len)

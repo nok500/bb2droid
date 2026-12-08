@@ -6,7 +6,8 @@
  * blob make-payload.py built for it. tabletest.c is written against the Classic's addresses; this
  * covers what differs: the page the header may name (the AP watchdog's, not the KPSS block), its
  * register offsets, the RAM window and deny ranges of the profile, the writable-page policy, and
- * TrustZone pets refused while the profile has no SCM buffer windows.
+ * TrustZone pets refused while the profile has no SCM buffer windows, and the kernel check
+ * (ow_check_linux): a zImage without the breadcrumb block and an ATAG list without q20_ramcon=.
  *
  *   cc -std=c11 -I devices/passport/bb10 -o check-msm8974 bb10/loader/hosttest/check-msm8974.c
  *   check-msm8974 <blob>   (make-payload.py build --preset hold --pmem-base 0xd15000 --ring-pa 0x9000,
@@ -14,6 +15,7 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "../loader-handoff.h"
 
@@ -41,8 +43,6 @@ static unsigned checks, failures;
     } while (0)
 
 static unsigned char blob[OWH_MEM_MAX], copy[OWH_MEM_MAX];
-static uint32_t blob_len;
-
 static void put32(unsigned char *b, uint32_t offset, uint32_t value)
 {
     b[offset] = (unsigned char)value;
@@ -50,6 +50,47 @@ static void put32(unsigned char *b, uint32_t offset, uint32_t value)
     b[offset + 2] = (unsigned char)(value >> 16);
     b[offset + 3] = (unsigned char)(value >> 24);
 }
+
+static unsigned char zimage[0x400], atags[0x100];
+
+/* A zImage of 0x400 bytes: the magic at +0x24, and with crumb the Q20 tag at +0x30 and a
+ * breadcrumb block at +0x200 that names page (complement ~page unless half). */
+static void make_zimage(int crumb, uint32_t page, int half)
+{
+    memset(zimage, 0, sizeof(zimage));
+    zimage[0x24] = 0x18, zimage[0x25] = 0x28, zimage[0x26] = 0x6F, zimage[0x27] = 0x01;
+    if (crumb) {
+        zimage[0x30] = 'Q', zimage[0x31] = '2', zimage[0x32] = '0', zimage[0x33] = 'B';
+        zimage[0x34] = 0x00, zimage[0x35] = 0x02;
+        zimage[0x200] = 'Q', zimage[0x201] = '2', zimage[0x202] = '0', zimage[0x203] = 'P';
+        zimage[0x204] = (unsigned char)page, zimage[0x205] = (unsigned char)(page >> 8);
+        zimage[0x206] = (unsigned char)(page >> 16), zimage[0x207] = (unsigned char)(page >> 24);
+        page = half ? page : ~page;
+        zimage[0x208] = (unsigned char)page, zimage[0x209] = (unsigned char)(page >> 8);
+        zimage[0x20A] = (unsigned char)(page >> 16), zimage[0x20B] = (unsigned char)(page >> 24);
+    }
+}
+
+/* An ATAG list: ATAG_CORE (5 words), ATAG_MEM 0x60000000@0x80000000, ATAG_CMDLINE with cmdline
+ * (none when NULL), ATAG_NONE. Returns its length. */
+static uint32_t make_atags(const char *cmdline)
+{
+    uint32_t at = 0, n;
+
+    memset(atags, 0, sizeof(atags));
+    put32(atags, at, 5), put32(atags, at + 4, OWA_CORE), at += 20;
+    put32(atags, at, 4), put32(atags, at + 4, OWA_MEM), put32(atags, at + 8, 0x60000000u);
+    put32(atags, at + 12, 0x80000000u), at += 16;
+    if (cmdline) {
+        n = (uint32_t)strlen(cmdline) + 1u;
+        n = (n + 3u) / 4u;
+        put32(atags, at, 2 + n), put32(atags, at + 4, OWA_CMDLINE);
+        memcpy(atags + at + 8, cmdline, strlen(cmdline));
+        at += 8 + 4 * n;
+    }
+    return at + 8; /* ATAG_NONE: two zero words */
+}
+static uint32_t blob_len;
 
 /* The blob with one word changed and the checksum made right again: what the header check must
  * still refuse on its own. */
@@ -125,6 +166,40 @@ int main(int argc, char **argv)
     put32(copy, OWH_O_TZ_WIN_LAST, 0x20000FFFu);
     put32(copy, OWH_O_TZ_COUNT, 1u | 4096u << 8);
     CHECK(ow_check_tz_header(copy) == OW_E_TZ_WINDOW);
+
+    /* the kernel check: no breadcrumb block, no q20_ramcon= word; the object is not read */
+    {
+        uint32_t len = make_atags("ignore_loglevel passport_wdog.init_s=60");
+
+        make_zimage(0, 0, 0);
+        CHECK(ow_check_linux(zimage, sizeof(zimage), atags, len, PMEM, PMEM_LEN) == OW_OK);
+        CHECK(ow_check_linux(zimage, sizeof(zimage), atags, len, 0, 0) == OW_OK);
+        CHECK(ow_check_linux(zimage, 0x20u, atags, len, PMEM, PMEM_LEN) == OW_E_ZIMAGE);   /* too short */
+        zimage[0x24] = 0;
+        CHECK(ow_check_linux(zimage, sizeof(zimage), atags, len, PMEM, PMEM_LEN) == OW_E_ZIMAGE); /* no magic */
+        /* a zImage with a breadcrumb block is refused, wherever it points */
+        make_zimage(1, PMEM + 0x1000u, 0);
+        CHECK(ow_check_linux(zimage, sizeof(zimage), atags, len, PMEM, PMEM_LEN) == OW_E_CRUMB_ADDR);
+        make_zimage(1, 0xBFEFC000u, 0);
+        CHECK(ow_check_linux(zimage, sizeof(zimage), atags, len, PMEM, PMEM_LEN) == OW_E_CRUMB_ADDR);
+        make_zimage(1, PMEM + 0x1000u, 1);
+        CHECK(ow_check_linux(zimage, sizeof(zimage), atags, len, PMEM, PMEM_LEN) == OW_E_CRUMB_ADDR);
+        zimage[0x200] = 0;
+        CHECK(ow_check_linux(zimage, sizeof(zimage), atags, len, PMEM, PMEM_LEN) == OW_E_CRUMB_ADDR);
+        /* the ATAG list: a command line without q20_ramcon= */
+        make_zimage(0, 0, 0);
+        len = make_atags("q20_ramcon=0x40000@0xd55000");
+        CHECK(ow_check_linux(zimage, sizeof(zimage), atags, len, PMEM, PMEM_LEN) == OW_E_RAMCON);
+        len = make_atags("ignore_loglevel q20_ramcon=0");
+        CHECK(ow_check_linux(zimage, sizeof(zimage), atags, len, PMEM, PMEM_LEN) == OW_E_RAMCON);
+        len = make_atags("xq20_ramcon=1 ignore_loglevel"); /* not the word */
+        CHECK(ow_check_linux(zimage, sizeof(zimage), atags, len, PMEM, PMEM_LEN) == OW_OK);
+        len = make_atags(NULL);
+        CHECK(ow_check_linux(zimage, sizeof(zimage), atags, len, PMEM, PMEM_LEN) == OW_E_ATAGS);
+        len = make_atags("ignore_loglevel");
+        put32(atags, 4, OWA_MEM); /* not ATAG_CORE first */
+        CHECK(ow_check_linux(zimage, sizeof(zimage), atags, len, PMEM, PMEM_LEN) == OW_E_ATAGS);
+    }
 
     printf("check-msm8974: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

@@ -81,8 +81,8 @@ python3 bb10/payload/make-payload.py show payload.blob
 The table is the Classic's. With `DEVICE=passport` (an MSM8974 profile) the templates come from
 `out/passport/`, and the presets change: `hold-quick` is gone and no preset has the fallback, since
 the payload does not reprogram that SoC's watchdog; after the hold, the stock watchdog bites 26 s
-after the last pet (bark 25 s). `kernel` jumps to `0x80008000` with `r1 = ~0` and the device tree
-at `r2 = 0x81E00000`. The TrustZone presets are refused until the profile has SCM buffer windows.
+after the last pet (bark 25 s). `kernel` jumps to `0x80008000` with `r1 = ~0` and the ATAG list
+at `r2 = 0x81E00000`, which the decompressor merges into the device tree appended to the zImage. The TrustZone presets are refused until the profile has SCM buffer windows.
 
 `build -h` lists the options. `--pmem-base` places the word page at `+0` and the text log at `+0x2000..+0x3ffff` of the preserved-memory object, and denies the two parts of that object that belong to the Linux kernel (`+0x1000`, `+0x40000..`).
 

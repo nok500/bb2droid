@@ -47,6 +47,26 @@ build options (each overrides the entry of the same name in the configuration fi
                            breadcrumb page is checked to be at +0x1000.
     --core-empty           Write ATAG_CORE without data (size 2). The default is size 5.
 
+The device (DEVICE, default classic) is read from devices/<name>/bb10/device-profile.h, as
+make-payload.py reads it. Everything above is the Classic's (MSM8960). On an MSM8974 profile (the
+Passport) the list is for the kernel of kernel/msm8974, which boots from a device tree appended to
+its zImage and takes only the memory banks and the command line from this list
+(CONFIG_ARM_ATAG_DTB_COMPAT):
+    - the RAM map is devices/<name>/hardware/memory-map.csv, and every bank must lie in the profile's
+      LINUX_BANKS (payload-policy.py), the banks the payload may write the kernel into;
+    - PHYS_OFFSET is the first of those banks (the kernel patches it at run time from the address it
+      runs at: CONFIG_ARM_PATCH_PHYS_VIRT and CONFIG_AUTO_ZRELADDR, which --kernel-config checks with
+      CONFIG_ARM_APPENDED_DTB and CONFIG_ARM_ATAG_DTB_COMPAT); phys_offset of build-info.txt is not read;
+    - the list goes to PHYS_OFFSET + 0x01E00000 unless --load-addr says otherwise, where the payload's
+      kernel preset points r2;
+    - that kernel keeps no breadcrumb page and no RAM console in preserved memory: a zImage with the
+      breadcrumb block, a kernel configuration with CONFIG_Q20_BREADCRUMB or a RAM console,
+      --breadcrumb and --trace-object are refused, and so is every switch of the Classic's kernels
+      (q20_*, board_q20_*, kgsl.*, androidboot.q20.*), q20_ramcon= and q20_park= among them. The
+      loader refuses such a zImage or list too;
+    - passport_handoff_wdog.period must be 1..20 (s; the AP watchdog barks 25 s after a pet), and
+      kernel_s and init_s decimal numbers.
+
 Basis of the format (Sony 3.4.113 kernel, commit e52cfeaf):
     arch/arm/include/asm/setup.h lines 21-46, 75-84, 122-127, 180-181 (tag numbers and structures)
     arch/arm/kernel/head-common.S lines 46-68 __vet_atags (r2 alignment, first tag ATAG_CORE, size 5 or 2)
@@ -147,6 +167,48 @@ TRACE_OBJ_RAMCON = (0x40000, 0x40000)      # ram_console
 ZIMAGE_MAGIC = 0x016f2818         # zImage+0x24
 Q20_BC_ZTAG = 0x42303251          # zImage+0x30 "Q20B"
 Q20_BC_PARAM_MAGIC = 0x50303251   # block+0 "Q20P"
+
+
+# ---------------------------------------------------------------- the device
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..')
+# The Passport kernel's own switches (kernel/msm8974, passport-handoff-wdog.c): name -> allowed range.
+PASSPORT_SWITCHES = {'passport_handoff_wdog.period': (1, 20), 'passport_handoff_wdog.kernel_s': (0, None),
+                     'passport_handoff_wdog.init_s': (0, None)}
+# Switches only the Classic's kernels and Android image read (prefixes); refused for the Passport's.
+CLASSIC_PREFIXES = ('q20_', 'board_q20_', 'kgsl.', 'androidboot.q20.')
+PASSPORT_ATAG_OFFSET = 0x01E00000   # the list's place above PHYS_OFFSET: the payload's r2 (make-payload.py, preset kernel)
+PASSPORT_CONFIG = ('ARM_PATCH_PHYS_VIRT', 'AUTO_ZRELADDR', 'ARM_APPENDED_DTB', 'ARM_ATAG_DTB_COMPAT')
+
+
+def load_device(name):
+    """(soc, ram map, Linux banks) of devices/<name>. The map has the shape of Q20_RAM_MAP; for an MSM8960
+    profile it is Q20_RAM_MAP itself, for an MSM8974 profile it is read from hardware/memory-map.csv."""
+    folder = os.path.join(ROOT, 'devices', name)
+    with open(os.path.join(folder, 'bb10', 'device-profile.h'), encoding='utf-8') as f:
+        profile = f.read()
+    socs = [soc for soc in ('msm8960', 'msm8974') if re.search(r'^#define DEV_SOC_%s 1$' % soc.upper(), profile, re.M)]
+    if len(socs) != 1:
+        raise SystemExit('%s/bb10/device-profile.h must name one SoC (DEV_SOC_MSM8960, DEV_SOC_MSM8974)' % folder)
+    if socs[0] == 'msm8960':
+        return 'msm8960', Q20_RAM_MAP, None
+    import csv
+    ram_map = []
+    with open(os.path.join(folder, 'hardware', 'memory-map.csv'), encoding='utf-8') as f:
+        for row in csv.DictReader(f):
+            ram_map.append((parse_num(row['start']), parse_num(row['end']) + 1, row['kind'], row['name']))
+    policy = {}
+    path = os.path.join(folder, 'bb10', 'payload-policy.py')
+    with open(path, encoding='utf-8') as f:
+        exec(compile(f.read(), path, 'exec'), policy)
+    return 'msm8974', ram_map, [(lo, hi + 1) for lo, hi in policy['LINUX_BANKS']]
+
+
+def use_device(name):
+    """Make devices/<name> the one the checks are for."""
+    global DEVICE, SOC, RAM_MAP, LINUX_BANKS
+    DEVICE = name
+    SOC, RAM_MAP, LINUX_BANKS = load_device(name)
 
 
 class AtagError(Exception):
@@ -288,9 +350,9 @@ def encode(banks, cmdline=None, initrd=None, core_empty=False):
 
 
 def auto_banks(phys_offset, excludes=(), align=MIB):
-    """The sysram parts of the built-in map at or above PHYS_OFFSET, minus excludes, aligned to align."""
+    """The sysram parts of the device's map at or above PHYS_OFFSET, minus excludes, aligned to align."""
     banks = []
-    for start, end, kind, _name in Q20_RAM_MAP:
+    for start, end, kind, _name in RAM_MAP:
         if kind != 'sysram':
             continue
         pieces = [(max(start, phys_offset), end)]
@@ -502,10 +564,14 @@ def check(blob, opt):
                         % (start, po))
         if start + size > 1 << 32:
             errs.append('bank 0x%08x+0x%x: goes past 4 GiB' % (start, size))
-        for m0, m1, kind, name in Q20_RAM_MAP:
+        for m0, m1, kind, name in RAM_MAP:
             if kind != 'sysram' and overlap(start, start + size, m0, m1):
                 errs.append('bank 0x%08x-0x%08x overlaps the reserved region %s (0x%08x-0x%08x)'
                             % (start, start + size - 1, name, m0, m1 - 1))
+        if LINUX_BANKS is not None and not any(l0 <= start and start + size <= l1 for l0, l1 in LINUX_BANKS):
+            errs.append('bank 0x%08x-0x%08x is outside the banks the payload may write a kernel into (LINUX_BANKS of '
+                        'devices/%s: %s)' % (start, start + size - 1, DEVICE,
+                                             ', '.join('0x%08x-0x%08x' % (l0, l1 - 1) for l0, l1 in LINUX_BANKS)))
     srt = sorted(banks)
     if srt != banks:
         warns.append('banks are not in address order (the kernel sorts them, but address order is safer)')
@@ -536,8 +602,20 @@ def check(blob, opt):
     words = cl.split()
     if any(w.startswith('mem=') for w in words):
         warns.append('mem= on the command line replaces all ATAG_MEM (setup.c early_mem)')
+    if SOC == 'msm8974':
+        for w in words:
+            key, _eq, val = w.partition('=')
+            if key.startswith(CLASSIC_PREFIXES):
+                errs.append('%s: a switch of the Classic\'s kernels, which the kernel of kernel/msm8974 does not read%s'
+                            % (w, ' (it keeps nothing in preserved memory, and the loader refuses the word)'
+                               if key in ('q20_ramcon', 'q20_park') else ''))
+            elif key in PASSPORT_SWITCHES:
+                lo, hi = PASSPORT_SWITCHES[key]
+                if not val.isdigit() or int(val) < lo or (hi is not None and int(val) > hi):
+                    errs.append('%s must be a decimal number of %d..%s' % (w, lo, hi if hi is not None else ''))
     s['ramcon'] = opt.get('ramcon_default')
-    for w in words:
+    # The Classic's switches (on the Passport each is an error of its own, above).
+    for w in (words if SOC == 'msm8960' else ()):
         if w.startswith('q20_ramcon='):
             v = w.split('=', 1)[1]
             try:
@@ -666,7 +744,7 @@ def check(blob, opt):
             warns.append('q20_chg=%s: writes charger registers (0x204 bit 1%s). Use it only after the read-only values have been checked on the device'
                          % (_chg[-1], ', 0x205, 0x220' if _chg[-1] == 'stock' else ''))
     if opt.get('kernel_cfg') is not None:
-        e, w = switch_option_check(words, opt['kernel_cfg'])
+        e, w = switch_option_check(words, opt['kernel_cfg']) if SOC == 'msm8960' else ([], [])
         errs.extend(e)
         warns.extend(w)
         # q20_android_defconfig builds in no initramfs: its /init is the Android ramdisk's.
@@ -767,6 +845,9 @@ def check(blob, opt):
                 say.append('ram_console 0x%x@0x%08x differs from the layout of the object 0x%08x (0x%x@0x%08x)'
                            % (s['ramcon'][1], s['ramcon'][0], obj, lay['ramcon'][1], lay['ramcon'][0]))
 
+    if SOC == 'msm8974' and opt.get('zimage_has_crumb'):
+        errs.append('the zImage has the Q20 breadcrumb block (+0x30 "Q20B"): it is not a kernel of kernel/msm8974, which '
+                    'writes nothing into preserved memory, and the loader refuses it')
     # Does the zImage that will really be loaded point at the same breadcrumb page?
     zb = opt.get('zimage_block')
     s['zimage_block'] = zb
@@ -803,6 +884,18 @@ def check(blob, opt):
             errs.append('zImage 0x%08x-0x%08x does not lie inside one bank' % (z0, z1 - 1))
         if z0 < kend:
             warns.append('zImage 0x%08x is below the end of the decompressed kernel 0x%08x (the decompressor relocates itself)' % (z0, kend))
+            # compressed/head.S: a decompressor in the way of the kernel copies itself (with the appended
+            # device tree, its bss, stack and malloc area) to just past the decompressed kernel's end. With
+            # 1 MiB to spare for the device tree growing by the ATAGs merged into it, nothing the kernel
+            # is given may lie there.
+            zw = opt.get('zimage_work') or (z0, z[1] + 0x11000)
+            reloc = (kend, kend + zw[1] + MIB)
+            s['decompressor_copy'] = reloc
+            if overlap(load, end, *reloc):
+                errs.append('ATAG 0x%08x-0x%08x lies where the decompressor copies itself (0x%08x-0x%08x)'
+                            % (load, end - 1, reloc[0], reloc[1] - 1))
+            if s['initrd'] and overlap(s['initrd'][0], s['initrd'][0] + s['initrd'][1], *reloc):
+                errs.append('the initrd lies where the decompressor copies itself (0x%08x-0x%08x)' % (reloc[0], reloc[1] - 1))
     if s['initrd']:
         i0, i1 = s['initrd'][0], s['initrd'][0] + s['initrd'][1]
         if not any(st <= i0 and i1 <= st + sz for st, sz in banks):
@@ -826,11 +919,15 @@ def check(blob, opt):
 
 def dump_text(blob, opt, errs, warns, s):
     L = []
-    L.append('# Q20 ATAG list (make-atags.py)')
+    L.append('# %s ATAG list (make-atags.py)' % ('Q20' if SOC == 'msm8960' else 'devices/' + DEVICE))
     L.append('size %d bytes, sha256 %s' % (len(blob), hashlib.sha256(blob).hexdigest()))
     L.append('physical load address 0x%08x (r2), end 0x%08x' % (opt['load_addr'], opt['load_addr'] + len(blob) - 1))
-    L.append('r0 = 0, r1 = %d (0x%x, MACH_TYPE_BB_CLASSIC), r2 = 0x%08x'
-             % (MACH_TYPE_BB_CLASSIC, MACH_TYPE_BB_CLASSIC, opt['load_addr']))
+    if SOC == 'msm8974':
+        L.append('r0 = 0, r1 = 0xffffffff (no machine number: the kernel boots from its appended device tree), r2 = 0x%08x '
+                 '(the decompressor merges banks and command line into that tree)' % opt['load_addr'])
+    else:
+        L.append('r0 = 0, r1 = %d (0x%x, MACH_TYPE_BB_CLASSIC), r2 = 0x%08x'
+                 % (MACH_TYPE_BB_CLASSIC, MACH_TYPE_BB_CLASSIC, opt['load_addr']))
     L.append('PHYS_OFFSET 0x%08x, kernel end 0x%08x, lowmem end (estimate) 0x%08x'
              % (opt['phys_offset'], opt['kernel_end'], s['lowmem_end']))
     L.append('')
@@ -856,9 +953,14 @@ def dump_text(blob, opt, errs, warns, s):
         L.append('0x%08x-0x%08x  %8.2f MiB' % (st, st + sz - 1, sz / MIB))
         total += sz
     L.append('total %.2f MiB' % (total / MIB))
+    if s.get('decompressor_copy'):
+        L.append('the decompressor copies itself to 0x%08x-0x%08x (estimate, with 1 MiB for the device tree)'
+                 % (s['decompressor_copy'][0], s['decompressor_copy'][1] - 1))
     L.append('')
     L.append('## Trace regions')
-    if s.get('object'):
+    if SOC == 'msm8974':
+        L.append('none: the kernel of kernel/msm8974 keeps no breadcrumb page or RAM console (devices/%s)' % DEVICE)
+    elif s.get('object'):
         o = s['object']
         L.append('object bb2droid_trace: 0x%08x-0x%08x%s' % (o['object'], o['object'] + TRACE_OBJ_SIZE - 1,
                  '' if o['object'] == TRACE_OBJ_DEFAULT else '  (differs from the default 0x%08x: the zImage must be fixed too)' % TRACE_OBJ_DEFAULT))
@@ -866,8 +968,9 @@ def dump_text(blob, opt, errs, warns, s):
         zb = s['zimage_block']
         L.append('breadcrumb block of the zImage: +0x%x, address 0x%08x, build default 0x%08x'
                  % (zb['offset'], zb['addr'], zb['default']))
-    L.append('breadcrumb page: %s' % ('0x%08x (4 KiB)' % s['breadcrumb'] if s['breadcrumb'] is not None else 'not checked (no --kernel-config)'))
-    L.append('ram_console: %s' % ('0x%08x-0x%08x (%d KiB)' % (s['ramcon'][0], s['ramcon'][0] + s['ramcon'][1] - 1, s['ramcon'][1] // 1024) if s['ramcon'] else 'none, or not checked'))
+    if SOC == 'msm8960':
+        L.append('breadcrumb page: %s' % ('0x%08x (4 KiB)' % s['breadcrumb'] if s['breadcrumb'] is not None else 'not checked (no --kernel-config)'))
+        L.append('ram_console: %s' % ('0x%08x-0x%08x (%d KiB)' % (s['ramcon'][0], s['ramcon'][0] + s['ramcon'][1] - 1, s['ramcon'][1] // 1024) if s['ramcon'] else 'none, or not checked'))
     if s.get('park') is not None:
         L.append('park page of the parked core (q20_park): 0x%08x (4 KiB). Q20Z block 0x%08x-0x%08x. Must equal --park-base of the loader%s'
                  % (s['park'], s['park'] + 0x400, s['park'] + 0x47f, ' (q20_tz=off: the kernel does not pet and only clears the H slot of the block)' if s.get('tz_off') else ''))
@@ -926,6 +1029,13 @@ def options_from(args, cfg):
     phys_offset = pick('phys_offset')
     kernel_end = pick('kernel_end')
     bi = pick('build_info')
+    if SOC == 'msm8974':
+        for name in ('breadcrumb', 'trace_object'):
+            if pick(name) is not None:
+                raise AtagError('--%s: the kernel of kernel/msm8974 keeps no breadcrumb page or RAM console in preserved '
+                                'memory' % name.replace('_', '-'))
+        if phys_offset is None:
+            phys_offset = '0x%x' % LINUX_BANKS[0][0]
     if bi:
         kv = read_kv(bi)
         if phys_offset is None and 'phys_offset' in kv:
@@ -937,7 +1047,8 @@ def options_from(args, cfg):
     # Without evidence, assume a generous 32 MiB.
     opt['kernel_end'] = parse_num(kernel_end) if kernel_end is not None else opt['phys_offset'] + 32 * MIB
     load = pick('load_addr')
-    opt['load_addr'] = parse_num(load) if load is not None else opt['phys_offset'] + 0x100
+    opt['load_addr'] = (parse_num(load) if load is not None else
+                        opt['phys_offset'] + (PASSPORT_ATAG_OFFSET if SOC == 'msm8974' else 0x100))
     kc = pick('kernel_config')
     opt['breadcrumb'] = None
     opt['ramcon_default'] = None
@@ -946,6 +1057,13 @@ def options_from(args, cfg):
     if kc:
         kv = read_kv(kc)
         opt['kernel_cfg'] = kv
+        if SOC == 'msm8974':
+            if kv.get('CONFIG_Q20_BREADCRUMB') == 'y' or 'CONFIG_Q20_RAM_CONSOLE_PHYS' in kv:
+                raise AtagError('%s: a kernel with the Q20 breadcrumb page or RAM console, not one of kernel/msm8974' % kc)
+            missing = [o for o in PASSPORT_CONFIG if kv.get('CONFIG_' + o) != 'y']
+            if missing:
+                raise AtagError('%s: the kernel lacks %s, without which it does not run from the high bank on the device '
+                                'tree appended to it with this list merged in' % (kc, ', '.join('CONFIG_' + o for o in missing)))
         opt['tz_wdt'] = kv.get('CONFIG_Q20_TZ_WDT') == 'y'
         if kv.get('CONFIG_Q20_BREADCRUMB') == 'y':
             opt['breadcrumb'] = parse_num(kv['CONFIG_Q20_BREADCRUMB_PHYS'])
@@ -971,7 +1089,12 @@ def options_from(args, cfg):
         with open(zf, 'rb') as f:
             zblob = f.read()
         zsize = len(zblob)
-        opt['zimage_block'] = zimage_crumb_block(zblob)
+        if SOC == 'msm8974':
+            if len(zblob) < 0x40 or struct.unpack_from('<I', zblob, 0x24)[0] != ZIMAGE_MAGIC:
+                raise AtagError('%s is not a zImage (no 0x%08x at +0x24)' % (zf, ZIMAGE_MAGIC))
+            opt['zimage_has_crumb'] = struct.unpack_from('<I', zblob, 0x30)[0] == Q20_BC_ZTAG
+        else:
+            opt['zimage_block'] = zimage_crumb_block(zblob)
     z = pick('zimage')
     opt['zimage'] = None
     if z:
@@ -1076,6 +1199,8 @@ def cmd_parse(args):
 
 def cmd_selftest(_args):
     n = 0
+    device = DEVICE
+    use_device('classic')
 
     def ok(cond, what):
         nonlocal n
@@ -1359,8 +1484,90 @@ def cmd_selftest(_args):
     # 7. The kernel's handling of 4 GiB: the last bank loses one page.
     kb = kernel_view_of_banks(b)
     ok(kb[1] == (0xc0000000, 0x3ffff000), '4 GiB bank %r' % (kb,))
+    # 8. The Passport (an MSM8974 profile), when devices/passport is there.
+    if os.path.exists(os.path.join(ROOT, 'devices', 'passport', 'bb10', 'device-profile.h')):
+        n = selftest_passport(ok, n)
+    use_device(device)
     print('selftest passed: %d items' % n)
     return 0
+
+
+def selftest_passport(ok, n):
+    """The checks of an MSM8974 profile, with devices/passport. Returns the count of items."""
+    count = [n]
+
+    def ok2(cond, what):
+        count[0] += 1
+        ok(cond, 'passport: ' + what)
+
+    use_device('passport')
+    ok2(SOC == 'msm8974' and LINUX_BANKS == [(0x80000000, 0xe0000000)], 'profile %s %r' % (SOC, LINUX_BANKS))
+    ok2(RAM_MAP[0][0] == 0 and RAM_MAP[-1][1] == 1 << 32, 'map range')
+    for (a0, a1, _k, _n), (b0, _b1, _k2, _n2) in zip(RAM_MAP, RAM_MAP[1:]):
+        ok2(a0 < a1 == b0, 'map continuity 0x%x' % a1)
+    b = auto_banks(0x80000000)
+    ok2(b == [(0x80000000, 0x60000000)], 'computed banks %r' % (b,))
+    base = dict(phys_offset=0x80000000, kernel_end=0x81421b98, load_addr=0x81e00000, breadcrumb=None, ramcon_default=None,
+                zimage=(0x80008000, 0x4c0300), zimage_work=(0x80008000, 0x4d1300), kernel_cfg={'CONFIG_INITRAMFS_SOURCE': 'x'})
+
+    def errs_of(banks, cl='ignore_loglevel', **kw):
+        return check(encode(banks, cl, None), dict(base, **kw))[0]
+
+    ok2(errs_of(b) == [], 'error in a good list: %r' % errs_of(b))
+    ok2(errs_of(b, 'passport_handoff_wdog.period=5 passport_handoff_wdog.kernel_s=120 passport_handoff_wdog.init_s=60') == [],
+        'the watchdog driver\'s switches')
+    for cl, needle in (('q20_ramcon=0x40000@0xd55000', 'preserved memory'), ('q20_park=0xd95000', 'preserved memory'),
+                       ('q20_wdt=takeover', 'Classic'), ('board_q20_display.flip=4', 'Classic'),
+                       ('kgsl.mmutype=gpummu', 'Classic'), ('androidboot.q20.usb=acm', 'Classic'),
+                       ('passport_handoff_wdog.period=21', '1..20'), ('passport_handoff_wdog.period=0', '1..20'),
+                       ('passport_handoff_wdog.kernel_s=0x10', 'decimal')):
+        e = errs_of(b, 'ignore_loglevel ' + cl)
+        ok2(len(e) == 1 and needle in e[0], '%s: %r' % (cl, e))
+    for banks, needle in (([(0x20000000, 0x100000)], 'outside the banks'), ([(0x80000000, 0x60100000)], 'not RAM'),
+                          ([(0x80000000, 0x10000000), (0x11900000, 0x100000)], 'outside the banks')):
+        ok2(any(needle in x for x in errs_of(banks)), 'bank %r: %r' % (banks, errs_of(banks)))
+    e = errs_of(b, load_addr=0x81500000)
+    ok2(any('decompressor copies itself' in x for x in e), 'ATAG list on the decompressor\'s copy: %r' % (e,))
+    e = errs_of(b, zimage_has_crumb=True)
+    ok2(len(e) == 1 and 'breadcrumb block' in e[0], 'a zImage with the breadcrumb block: %r' % (e,))
+    # options_from: refusals, and the defaults
+    names = ('phys_offset', 'kernel_end', 'build_info', 'kernel_config', 'breadcrumb', 'trace_object', 'zimage',
+             'zimage_file', 'load_addr')
+    opt, _pick = options_from(argparse.Namespace(**dict.fromkeys(names)), {})
+    ok2(opt['phys_offset'] == 0x80000000 and opt['load_addr'] == 0x81e00000, 'defaults %r' % (opt,))
+    for key, value, needle in (('trace_object', '0xd15000', 'no breadcrumb'), ('breadcrumb', '0xd16000', 'no breadcrumb')):
+        try:
+            options_from(argparse.Namespace(**dict(dict.fromkeys(names), **{key: value})), {})
+            ok2(False, '%s accepted' % key)
+        except AtagError as error:
+            ok2(needle in str(error), '%s: %s' % (key, error))
+    import tempfile
+    good = ''.join('CONFIG_%s=y\n' % o for o in PASSPORT_CONFIG)
+    for text, needle in ((good.replace('CONFIG_ARM_ATAG_DTB_COMPAT=y\n', ''), 'ARM_ATAG_DTB_COMPAT'),
+                         (good + 'CONFIG_Q20_BREADCRUMB=y\nCONFIG_Q20_BREADCRUMB_PHYS=0xbfefc000\n', 'breadcrumb'),
+                         (good, None)):
+        with tempfile.NamedTemporaryFile('w', suffix='.config', delete=False) as f:
+            f.write(text)
+        try:
+            options_from(argparse.Namespace(**dict(dict.fromkeys(names), kernel_config=f.name)), {})
+            ok2(needle is None, 'kernel configuration without %s accepted' % needle)
+        except AtagError as error:
+            ok2(needle is not None and needle in str(error), 'kernel configuration: %s' % error)
+        finally:
+            os.unlink(f.name)
+    # the boot configurations of the device
+    boot = os.path.join(ROOT, 'devices', 'passport', 'boot')
+    for name in sorted(os.listdir(boot)) if os.path.isdir(boot) else ():
+        if name.endswith('.json'):
+            with open(os.path.join(boot, name), encoding='utf-8') as f:
+                cfg = json.load(f)
+            e = errs_of(b, cfg['cmdline'], load_addr=parse_num(cfg['load_addr']))
+            ok2(e == [] and parse_num(cfg['load_addr']) == 0x80000000 + PASSPORT_ATAG_OFFSET and
+                parse_num(cfg['zimage']) == 0x80008000, '%s: %r' % (name, e))
+    return count[0]
+
+
+use_device(os.environ.get('DEVICE', 'classic'))
 
 
 def main():

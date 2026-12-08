@@ -1,0 +1,5 @@
+{
+  "load_addr": "0x81E00000",
+  "zimage": "0x80008000",
+  "cmdline": "ignore_loglevel passport_handoff_wdog.period=5 passport_handoff_wdog.kernel_s=120 passport_handoff_wdog.init_s=60"
+}

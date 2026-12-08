@@ -106,7 +106,7 @@ def zimage_crumb(z):
     page = u32(z, off + 4)
     if u32(z, off + 8) != (~page & M32):
         return "breadcrumb block half patched"
-    return "breadcrumb page 0x%08x (the loader wants --pmem-base + 0x1000)" % page
+    return "breadcrumb page 0x%08x (the loader wants --pmem-base + 0x1000; an MSM8974 loader refuses the block)" % page
 
 
 def atags_walk(a):
@@ -140,7 +140,7 @@ def atags_cmdline(a):
         return "ATAG list without a command line"
     ramcon = [word for word in cmd.split(" ") if word.startswith("q20_ramcon=")]
     park = [word for word in cmd.split(" ") if word.startswith("q20_park=")]
-    return 'cmdline "%s"; %s (the loader wants <size>@--pmem-base + 0x40000); %s' % (
+    return 'cmdline "%s"; %s (the loader wants <size>@--pmem-base + 0x40000; an MSM8974 loader wants none); %s' % (
         cmd, ramcon[-1] if ramcon else "NO q20_ramcon=",
         park[-1] + " (the loader wants --park-base)" if park else "no q20_park= (the kernel is not told the park page)")
 

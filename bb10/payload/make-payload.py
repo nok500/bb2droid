@@ -719,8 +719,9 @@ PRESETS = {
 if SOC == "msm8974":
     # No reprogramming: hold-quick goes, and the others lose the fallback (after the hold the stock
     # watchdog bites 26 s after the last pet). The kernel is loaded at the start of the high bank,
-    # the device tree goes at +0x01E00000 (the MSM8974 boot image's tags offset), and r1 is ~0:
-    # a device-tree kernel ignores the machine number.
+    # r2 points at the ATAG list at +0x01E00000, which the decompressor merges into the device tree
+    # appended to the zImage (kernel/msm8974), and r1 is ~0: a device-tree kernel ignores the
+    # machine number.
     del PRESETS["hold-quick"]
     for _preset in PRESETS.values():
         _preset["flags"] &= ~D["F_WDT_FALLBACK"]

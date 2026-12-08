@@ -1,0 +1,445 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH 96/98] ARM: msm: Q20: GSBI8 I2C bus as BB10 left it, for the
+ torch
+
+The flash and torch LED driver of the BlackBerry Classic, a Maxim
+MAX77387, sits at 0x4A on GSBI8, which also carries the NFC controller.
+BB10's flash library opens it as /dev/i2c8 at 400 kHz.
+
+board-q20-gsbi8.c registers that bus as I2C adapter 8 (i2c-qup, QUP
+0x1A080000, IRQ SPI 161, 400 kHz) when the torch driver asks for it,
+and only after checking what BB10 left:
+- TLMM 36/37 on function 1.  No pin is reconfigured or driven: the
+  config_gpio hook is empty, which also keeps i2c-qup's GPIO bus
+  recovery from running, and no GPIO resource is given;
+- QUP MD/NS hold the 24 MHz BB10 programs for its other buses (MD
+  0x000100fb, NS rate fields 0x00fc005b), so enabling the clock sets
+  only the M/N, root and branch enables and rewrites the same rate;
+- PLL8 is active.  Unlike the other buses this file never votes for
+  PLL8: its clock refuses to start when PLL8 does not run;
+- the AHB branch starts, and GSBI8_CTRL, read with it on for that
+  moment, carries I2C: protocol 6 (I2C and UART, BB10's setting) or 2.
+  i2c-qup runs in GSBI shared mode, so GSBI8_CTRL is never written and
+  the protocol stays as BB10 left it.
+
+Otherwise nothing is written and the reason is kept for the torch
+driver's /proc file.  No NFC driver is added.  Q20_GSBI8_I2C has no
+prompt; the next patch selects it.
+---
+ arch/arm/mach-msm/Kconfig           |  14 ++
+ arch/arm/mach-msm/Makefile          |   1 +
+ arch/arm/mach-msm/board-q20-gsbi8.c | 339 ++++++++++++++++++++++++++++++++++++
+ arch/arm/mach-msm/board-q20-gsbi8.h |  19 ++
+ 4 files changed, 373 insertions(+)
+ create mode 100644 arch/arm/mach-msm/board-q20-gsbi8.c
+ create mode 100644 arch/arm/mach-msm/board-q20-gsbi8.h
+
+diff --git a/arch/arm/mach-msm/Kconfig b/arch/arm/mach-msm/Kconfig
+index 08b27fe..071a63f 100644
+--- a/arch/arm/mach-msm/Kconfig
++++ b/arch/arm/mach-msm/Kconfig
+@@ -1490,6 +1490,20 @@ config Q20_IDLE
+ 	  happens.  For bringing up idle only: visible only with the test
+ 	  initramfs built in.  See arch/arm/mach-msm/board-q20-idle.c.
+ 
++config Q20_GSBI8_I2C
++	bool
++	depends on MACH_BB_CLASSIC && I2C_QUP
++	help
++	  Builds board-q20-gsbi8.c: the I2C bus of GSBI8 (QUP 0x1A080000,
++	  IRQ SPI 161, TLMM 36/37 on function 1) as BB10 left it, as
++	  adapter 8 at 400 kHz.  It is registered only when the torch
++	  driver asks for it, and only after the pins, the QUP clock (BB10's
++	  24 MHz, PLL8 running; no vote is written) and GSBI8_CTRL (I2C, or
++	  I2C and UART) were found as expected.  i2c-qup runs in GSBI
++	  shared mode, so GSBI8_CTRL is never written; the pins are never
++	  driven.  The NFC controller on the same bus gets no driver.
++	  Selected by Q20_TORCH.
++
+ endif
+ 
+ config MSM_STACKED_MEMORY
+diff --git a/arch/arm/mach-msm/Makefile b/arch/arm/mach-msm/Makefile
+index 7c4f7e0..a29ea34 100644
+--- a/arch/arm/mach-msm/Makefile
++++ b/arch/arm/mach-msm/Makefile
+@@ -358,6 +358,7 @@ obj-$(CONFIG_Q20_SENSORS) += board-q20-sensors.o board-q20-sensor-chips.o
+ obj-$(CONFIG_Q20_BT) += board-q20-bt.o
+ obj-$(CONFIG_Q20_AUDIO_PROBE) += board-q20-audio.o
+ obj-$(CONFIG_Q20_IDLE) += board-q20-idle.o
++obj-$(CONFIG_Q20_GSBI8_I2C) += board-q20-gsbi8.o
+ 
+ CFLAGS_msm_vibrator.o += -Idrivers/staging/android
+ CFLAGS_board-9615.o += -Idrivers/usb/gadget
+diff --git a/arch/arm/mach-msm/board-q20-gsbi8.c b/arch/arm/mach-msm/board-q20-gsbi8.c
+new file mode 100644
+index 0000000..0565614
+--- /dev/null
++++ b/arch/arm/mach-msm/board-q20-gsbi8.c
+@@ -0,0 +1,339 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright The bb2droid Authors */
++/*
++ * BlackBerry Classic (Q20): the I2C bus of GSBI8 as BB10 left it
++ * (CONFIG_Q20_GSBI8_I2C, selected by CONFIG_Q20_TORCH).
++ *
++ * GSBI8 carries the MAX77387 flash and torch LED driver (7-bit 0x4A, BB10's
++ * /dev/i2c8 at 400 kHz) and the NFC controller.  Linux has no NFC driver and
++ * this file adds none: the adapter is registered only for the torch, and
++ * only when board-q20-torch.c asks for it (q20_torch=on on the command line).
++ *
++ * GSBI 0x1A000000, QUP 0x1A080000 (MSM_GSBI8_PHYS + 0x80000), QUP IRQ SPI
++ * 161 (GSBI8_QUP_IRQ), TLMM 36 SDA / 37 SCL on function 1 (the BB10 camera
++ * finder saw function 1 in every sample).  Clock registers (clock-8960.c):
++ * HCLK_CTL 0x2AA0 (branch bit 4), QUP MD 0x2AA8, NS 0x2AAC, RESET 0x2ABC,
++ * halt bits 11 (gsbi8_p_clk) and 8 (gsbi8_qup_clk) of CLK_HALT_CFPB_STATEB
++ * 0x2FD0.
++ *
++ * The bus is registered only when all of these hold (checked once, at the
++ * first request; otherwise nothing is written and the reason is logged and
++ * kept for /proc/q20_torch):
++ *   - TLMM 36 and 37 are on function 1 (nothing here reconfigures a pin);
++ *   - the QUP MD/NS registers hold the 24 MHz BB10 programs for its other
++ *     buses (MD 0x000100fb, NS rate fields 0x00fc005b = F_GSBI_QUP(24000000,
++ *     pll8, 4, 1, 4)), so enabling the clock sets only the M/N, root and
++ *     branch enable bits and the rate fields keep their value;
++ *   - PLL8 is running.  This file never votes for it (board-q20-batt.c,
++ *     board-q20-input.c and board-q20-sensors.c do, when they run); its
++ *     clock refuses to start when PLL8 is not active;
++ *   - the AHB branch starts (an access to the block would hang otherwise);
++ *   - GSBI8_CTRL, read with the AHB branch on for that moment, carries I2C:
++ *     protocol 6 (I2C and UART, BB10's setting) or 2 (I2C).  i2c-qup runs in
++ *     GSBI shared mode, so GSBI8_CTRL is never written and the protocol
++ *     stays as BB10 left it.
++ * HCLK_CTL is put back as it was found after that read.
++ *
++ * What is written once the bus is up: the QUP block's own registers
++ * (i2c-qup: a software reset at probe and the I2C set-up at the first
++ * transfer), the GSBI8 QUP clock's enable bits and MD/NS rate fields with the
++ * values they already hold (rcg_clk_enable, set_rate_mnd), and HCLK_CTL bit
++ * 4.  i2c-qup's runtime PM switches the clocks off again a second after the
++ * last transfer.  The pins are never driven: the platform data has a
++ * msm_i2c_config_gpio hook that does nothing, which also keeps i2c-qup's
++ * bus-busy recovery (GPIO bit-banging) from running, and no GPIO resource is
++ * given.  Nothing here writes GSBI8_CTRL, a TLMM register, the PMIC, a
++ * regulator, the RPM or a PLL vote.
++ *
++ * i2c-dev makes /dev/i2c-8 (root only, like the other buses).
++ * board-q20-torch.c claims 0x4A, so i2c-dev refuses that address without
++ * I2C_SLAVE_FORCE.  Hidden while the q20_defconfig initramfs is built in.
++ */
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/device.h>
++#include <linux/platform_device.h>
++#include <linux/delay.h>
++#include <linux/clkdev.h>
++#include <linux/io.h>
++#include <linux/err.h>
++#include <linux/ioport.h>
++#include <linux/string.h>
++#include <linux/ratelimit.h>
++#include <linux/i2c.h>
++
++#include <mach/board.h>
++#include <mach/irqs.h>
++#include <mach/msm_iomap.h>
++#include <mach/clk-provider.h>
++
++#include "clock-local.h"
++#include "board-q20-gsbi8.h"
++
++#define Q20_GSBI8		8
++#define Q20_GSBI8_PHYS		0x1A000000
++#define Q20_GSBI8_QUP_PHYS	0x1A080000
++#define Q20_GSBI8_SDA		36
++#define Q20_GSBI8_SCL		37
++#define Q20_GSBI8_HZ		400000		/* BB10's flash library */
++#define Q20_GSBI8_CC(off)	(MSM_CLK_CTL_BASE + (off))
++#define Q20_GSBI8_HCLK_CTL	Q20_GSBI8_CC(0x29C0 + 0x20 * (Q20_GSBI8 - 1))	/* 0x2AA0 */
++#define Q20_GSBI8_QUP_MD	Q20_GSBI8_CC(0x29C8 + 0x20 * (Q20_GSBI8 - 1))	/* 0x2AA8 */
++#define Q20_GSBI8_QUP_NS	Q20_GSBI8_CC(0x29CC + 0x20 * (Q20_GSBI8 - 1))	/* 0x2AAC */
++#define Q20_GSBI8_RESET		Q20_GSBI8_CC(0x29DC + 0x20 * (Q20_GSBI8 - 1))	/* 0x2ABC */
++#define Q20_GSBI8_HALT		Q20_GSBI8_CC(0x2FD0)	/* CLK_HALT_CFPB_STATEB */
++#define Q20_GSBI8_QUP_HALT_BIT	8	/* clock-8960.c gsbi8_qup_clk */
++#define Q20_GSBI8_P_HALT_BIT	11	/* clock-8960.c gsbi8_p_clk */
++#define Q20_GSBI8_PLL8_STATUS	Q20_GSBI8_CC(0x3158)
++#define Q20_GSBI8_PLL_ENA_SC0	Q20_GSBI8_CC(0x34C0)
++#define Q20_GSBI8_PLL8_VOTE	BIT(8)
++#define Q20_GSBI8_PLL8_ACTIVE	BIT(16)
++#define Q20_GSBI8_HCLK_EN	BIT(4)
++#define Q20_GSBI8_QUP_RATE	24000000
++/* F_GSBI_QUP(24000000, pll8, 4, 1, 4), what BB10 leaves in its other GSBIs. */
++#define Q20_GSBI8_MD_BB10	0x000100fb
++#define Q20_GSBI8_NS_BB10	0x00fc005b
++#define Q20_GSBI8_NS_RATE_MASK	0x00ff007f	/* BM(23,16) | BM(6,0): the rcg's ns_mask */
++#define Q20_GSBI8_GPIO_CFG(n)	(MSM_TLMM_BASE + 0x1000 + 0x10 * (n))
++#define Q20_GSBI8_GPIO_IO(n)	(MSM_TLMM_BASE + 0x1004 + 0x10 * (n))
++#define Q20_GSBI8_CFG_FUNC(cfg)	(((cfg) >> 2) & 0xf)
++
++/* Reads only: PLL8 must already run.  No vote is written. */
++static int q20_gsbi8_pll8_enable(struct clk *c)
++{
++	int n;
++
++	for (n = 0; n < 100; n++) {
++		if (readl_relaxed(Q20_GSBI8_PLL8_STATUS) & Q20_GSBI8_PLL8_ACTIVE)
++			return 0;
++		udelay(1);
++	}
++	pr_err_ratelimited("q20: gsbi8: PLL8 is not active (status 0x%x, apps vote %d): the bus clock is not started\n",
++			   readl_relaxed(Q20_GSBI8_PLL8_STATUS),
++			   !!(readl_relaxed(Q20_GSBI8_PLL_ENA_SC0) & Q20_GSBI8_PLL8_VOTE));
++	return -ETIMEDOUT;
++}
++
++static struct clk_ops q20_gsbi8_pll8_ops = {
++	.enable = q20_gsbi8_pll8_enable,
++};
++
++static struct clk q20_gsbi8_pll8_clk = {
++	.dbg_name = "q20_gsbi8_pll8_clk",
++	.ops = &q20_gsbi8_pll8_ops,
++	.rate = 384000000,
++	CLK_INIT(q20_gsbi8_pll8_clk),
++};
++
++/* F_GSBI_QUP(24000000, pll8, 4, 1, 4): MD 0x000100fb, NS rate fields 0x00fc005b. */
++static struct clk_freq_tbl q20_gsbi8_clk_tbl_qup[] = {
++	{
++		.freq_hz = Q20_GSBI8_QUP_RATE,
++		.src_clk = &q20_gsbi8_pll8_clk,
++		.md_val = MD8(16, 1, 0, 4),
++		.ns_val = NS(23, 16, 4, 1, 5, 4, 3, 4, 2, 0, 3),
++	},
++	F_END
++};
++
++static struct rcg_clk q20_gsbi8_qup_clk = {
++	.b = {
++		.ctl_reg = Q20_GSBI8_QUP_NS,
++		.en_mask = BIT(9),
++		.reset_reg = Q20_GSBI8_RESET,
++		.reset_mask = BIT(0),
++		.halt_reg = Q20_GSBI8_HALT,
++		.halt_bit = Q20_GSBI8_QUP_HALT_BIT,
++	},
++	.ns_reg = Q20_GSBI8_QUP_NS,
++	.md_reg = Q20_GSBI8_QUP_MD,
++	.root_en_mask = BIT(11),
++	.ns_mask = (BM(23, 16) | BM(6, 0)),
++	.mnd_en_mask = BIT(8),
++	.set_rate = set_rate_mnd,
++	.freq_tbl = q20_gsbi8_clk_tbl_qup,
++	.current_freq = &rcg_dummy_freq,
++	.c = {
++		.dbg_name = "q20_gsbi8_qup_clk",
++		.ops = &clk_ops_rcg,
++		CLK_INIT(q20_gsbi8_qup_clk.c),
++	},
++};
++
++static struct branch_clk q20_gsbi8_p_clk = {
++	.b = {
++		.ctl_reg = Q20_GSBI8_HCLK_CTL,
++		.en_mask = Q20_GSBI8_HCLK_EN,
++		.halt_reg = Q20_GSBI8_HALT,
++		.halt_bit = Q20_GSBI8_P_HALT_BIT,
++	},
++	.c = {
++		.dbg_name = "q20_gsbi8_p_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(q20_gsbi8_p_clk.c),
++	},
++};
++
++static struct clk_lookup q20_gsbi8_lookups[] = {
++	CLK_LOOKUP("core_clk", q20_gsbi8_qup_clk.c, "qup_i2c.8"),
++	CLK_LOOKUP("iface_clk", q20_gsbi8_p_clk.c, "qup_i2c.8"),
++};
++
++/* The pins stay as BB10 set them up; this hook also turns off bus recovery. */
++static void q20_gsbi8_config_gpio(int iface, int config_type)
++{
++}
++
++/* Shared mode: i2c-qup does not take or write GSBI8_CTRL (protocol 6 stays). */
++static struct msm_i2c_platform_data q20_gsbi8_pdata = {
++	.clk_freq = Q20_GSBI8_HZ,
++	.src_clk_rate = Q20_GSBI8_QUP_RATE,
++	.use_gsbi_shared_mode = 1,
++	.msm_i2c_config_gpio = q20_gsbi8_config_gpio,
++};
++
++static struct resource q20_gsbi8_resources[] = {
++	{
++		.name	= "qup_phys_addr",
++		.start	= Q20_GSBI8_QUP_PHYS,
++		.end	= Q20_GSBI8_QUP_PHYS + 0x1000 - 1,
++		.flags	= IORESOURCE_MEM,
++	},
++	{
++		.name	= "qup_err_intr",
++		.start	= GSBI8_QUP_IRQ,
++		.end	= GSBI8_QUP_IRQ,
++		.flags	= IORESOURCE_IRQ,
++	},
++};
++
++static struct platform_device q20_gsbi8_qup_device = {
++	.name = "qup_i2c",
++	.id = Q20_GSBI8,
++	.num_resources = ARRAY_SIZE(q20_gsbi8_resources),
++	.resource = q20_gsbi8_resources,
++	.dev = { .platform_data = &q20_gsbi8_pdata },
++};
++
++static char q20_gsbi8_bus_state[112] = "not asked for";
++static char q20_gsbi8_as_found[224];
++
++const char *q20_gsbi8_state(void)
++{
++	return q20_gsbi8_bus_state;
++}
++
++const char *q20_gsbi8_found(void)
++{
++	return q20_gsbi8_as_found[0] ? q20_gsbi8_as_found : "-";
++}
++
++/*
++ * Log what BB10 left of GSBI8, check that it can be used as it is and
++ * register its QUP with i2c-qup as adapter 8.  Once per boot.
++ */
++struct i2c_adapter * __init q20_gsbi8_i2c_up(void)
++{
++	static bool done;
++	u32 hclk = readl_relaxed(Q20_GSBI8_HCLK_CTL);
++	u32 md = readl_relaxed(Q20_GSBI8_QUP_MD);
++	u32 ns = readl_relaxed(Q20_GSBI8_QUP_NS);
++	u32 halt = readl_relaxed(Q20_GSBI8_HALT);
++	u32 c_scl = __raw_readl(Q20_GSBI8_GPIO_CFG(Q20_GSBI8_SCL));
++	u32 c_sda = __raw_readl(Q20_GSBI8_GPIO_CFG(Q20_GSBI8_SDA));
++	int l_scl = __raw_readl(Q20_GSBI8_GPIO_IO(Q20_GSBI8_SCL)) & 1;
++	int l_sda = __raw_readl(Q20_GSBI8_GPIO_IO(Q20_GSBI8_SDA)) & 1;
++	int pll8 = !!(readl_relaxed(Q20_GSBI8_PLL8_STATUS) & Q20_GSBI8_PLL8_ACTIVE);
++	void __iomem *gsbi;
++	struct i2c_adapter *adap;
++	u32 ctrl, prot;
++	int n, rc;
++
++	if (done)
++		return NULL;
++	done = true;
++	snprintf(q20_gsbi8_as_found, sizeof(q20_gsbi8_as_found),
++		 "HCLK_CTL 0x%x QUP MD 0x%08x NS 0x%08x RESET 0x%x halt 0x%08x PLL8 vote %d active %d SDA TLMM %d cfg 0x%x level %d SCL TLMM %d cfg 0x%x level %d",
++		 hclk, md, ns, readl_relaxed(Q20_GSBI8_RESET), halt,
++		 !!(readl_relaxed(Q20_GSBI8_PLL_ENA_SC0) & Q20_GSBI8_PLL8_VOTE), pll8,
++		 Q20_GSBI8_SDA, c_sda, l_sda, Q20_GSBI8_SCL, c_scl, l_scl);
++	pr_info("q20: gsbi8: as found: %s\n", q20_gsbi8_as_found);
++	if (Q20_GSBI8_CFG_FUNC(c_scl) != 1 || Q20_GSBI8_CFG_FUNC(c_sda) != 1) {
++		strlcpy(q20_gsbi8_bus_state, "refused: TLMM 36/37 not on function 1",
++			sizeof(q20_gsbi8_bus_state));
++		pr_err("q20: gsbi8: the bus pins are not on the GSBI function (1) and this driver does not reconfigure them: no bus\n");
++		return NULL;
++	}
++	if (md != Q20_GSBI8_MD_BB10 || (ns & Q20_GSBI8_NS_RATE_MASK) != Q20_GSBI8_NS_BB10) {
++		strlcpy(q20_gsbi8_bus_state, "refused: QUP MD/NS not BB10's 24 MHz",
++			sizeof(q20_gsbi8_bus_state));
++		pr_err("q20: gsbi8: QUP MD/NS are not the 24 MHz values (0x%08x/0x%08x): this driver does not program another rate: no bus\n",
++		       Q20_GSBI8_MD_BB10, Q20_GSBI8_NS_BB10);
++		return NULL;
++	}
++	if (!pll8) {
++		strlcpy(q20_gsbi8_bus_state, "refused: PLL8 not active (no vote is written here)",
++			sizeof(q20_gsbi8_bus_state));
++		pr_err("q20: gsbi8: PLL8 is not running and this driver does not vote for it: no bus\n");
++		return NULL;
++	}
++	if (!l_scl || !l_sda)
++		pr_warn("q20: gsbi8: an idle I2C bus reads 1 on both lines: the pull-up supply may be off or a chip holds the bus\n");
++
++	writel_relaxed(hclk | Q20_GSBI8_HCLK_EN, Q20_GSBI8_HCLK_CTL);
++	mb();
++	for (n = 0; n < 500; n++) {
++		if (!(readl_relaxed(Q20_GSBI8_HALT) & BIT(Q20_GSBI8_P_HALT_BIT)))
++			break;
++		udelay(1);
++	}
++	if (n == 500) {
++		writel_relaxed(hclk, Q20_GSBI8_HCLK_CTL);
++		mb();
++		strlcpy(q20_gsbi8_bus_state, "refused: AHB branch does not start",
++			sizeof(q20_gsbi8_bus_state));
++		pr_err("q20: gsbi8: the GSBI8 bus clock does not start (halt 0x%x): no bus\n",
++		       readl_relaxed(Q20_GSBI8_HALT));
++		return NULL;
++	}
++	ctrl = 0xffffffff;
++	gsbi = ioremap(Q20_GSBI8_PHYS, 4);
++	if (gsbi) {
++		ctrl = readl_relaxed(gsbi);
++		iounmap(gsbi);
++	}
++	writel_relaxed(hclk, Q20_GSBI8_HCLK_CTL);
++	mb();
++	prot = (ctrl >> 4) & 7;
++	pr_info("q20: gsbi8: GSBI8_CTRL as found 0x%x (protocol %u; 6 is I2C and UART, 2 is I2C)\n",
++		ctrl, prot);
++	if (ctrl == 0xffffffff || (prot != 6 && prot != 2)) {
++		snprintf(q20_gsbi8_bus_state, sizeof(q20_gsbi8_bus_state),
++			 "refused: GSBI8_CTRL 0x%x does not carry I2C", ctrl);
++		pr_err("q20: gsbi8: GSBI8 does not carry I2C and this driver does not write the protocol of a shared GSBI: no bus\n");
++		return NULL;
++	}
++
++	clkdev_add_table(q20_gsbi8_lookups, ARRAY_SIZE(q20_gsbi8_lookups));
++	rc = platform_device_register(&q20_gsbi8_qup_device);
++	if (rc) {
++		snprintf(q20_gsbi8_bus_state, sizeof(q20_gsbi8_bus_state),
++			 "refused: qup_i2c.8 = %d", rc);
++		pr_err("q20: gsbi8: qup_i2c.8 = %d: no bus\n", rc);
++		return NULL;
++	}
++	adap = i2c_get_adapter(Q20_GSBI8);
++	if (!adap) {
++		strlcpy(q20_gsbi8_bus_state, "refused: i2c-qup added no adapter 8",
++			sizeof(q20_gsbi8_bus_state));
++		pr_err("q20: gsbi8: i2c-qup did not add adapter 8: no bus\n");
++		return NULL;
++	}
++	snprintf(q20_gsbi8_bus_state, sizeof(q20_gsbi8_bus_state),
++		 "i2c-8 on GSBI8, %d Hz, GSBI8_CTRL 0x%x (protocol %u, not written)",
++		 Q20_GSBI8_HZ, ctrl, prot);
++	pr_info("q20: gsbi8: I2C adapter 8 on GSBI8, %d Hz, QUP clock %d Hz from PLL8 as found; GSBI8_CTRL left at protocol %u\n",
++		Q20_GSBI8_HZ, Q20_GSBI8_QUP_RATE, prot);
++	return adap;
++}
+diff --git a/arch/arm/mach-msm/board-q20-gsbi8.h b/arch/arm/mach-msm/board-q20-gsbi8.h
+new file mode 100644
+index 0000000..f552c05
+--- /dev/null
++++ b/arch/arm/mach-msm/board-q20-gsbi8.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright The bb2droid Authors */
++/*
++ * BlackBerry Classic (Q20): the GSBI8 I2C bus (board-q20-gsbi8.c), for the
++ * torch driver (board-q20-torch.c) only.
++ */
++#ifndef __ARCH_ARM_MACH_MSM_BOARD_Q20_GSBI8_H
++#define __ARCH_ARM_MACH_MSM_BOARD_Q20_GSBI8_H
++
++struct i2c_adapter;
++
++/* Check GSBI8 as BB10 left it and register adapter 8; NULL when refused.  Once per boot. */
++struct i2c_adapter *q20_gsbi8_i2c_up(void);
++/* What happened ("not asked for", "refused: ...", "i2c-8 on GSBI8 ..."). */
++const char *q20_gsbi8_state(void);
++/* The clock and pin registers as found, "-" before the first call. */
++const char *q20_gsbi8_found(void);
++
++#endif

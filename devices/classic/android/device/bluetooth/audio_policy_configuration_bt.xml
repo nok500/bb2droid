@@ -17,8 +17,9 @@
 <!--
   BlackBerry Classic (Q20): frameworks/av/services/audiopolicy/config/audio_policy_configuration_generic.xml
   with one line added for the Bluetooth audio HAL module (bluetooth). Everything else equals the original.
-  Installed as /vendor/etc/audio_policy_configuration.xml (audio section of device.mk; only with
-  Q20_AUDIO_HAL=stub and Q20_WITH_BLUETOOTH=true).
+  Installed as /vendor/etc/audio_policy_configuration.xml (audio section of device.mk; with
+  Q20_WITH_BLUETOOTH=true, for either Q20_AUDIO_HAL). The primary module it includes is AOSP's for the
+  stub HAL and audio/primary_audio_policy_configuration.xml for the CAF HAL.
   Module "bluetooth" = /vendor/lib/hw/audio.bluetooth.default.so (system/bt/audio_bluetooth_hw, AUDIO_DEVICE_API_VERSION_2_0).
   A2DP is software SBC (encoded by the Bluetooth app), connected by FMQ to
   android.hardware.bluetooth.audio@2.1-impl inside the audio HAL service.

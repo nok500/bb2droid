@@ -1,0 +1,20 @@
+<!--
+  SPDX-License-Identifier: Apache-2.0
+  Copyright The bb2droid Authors
+
+  Added with Q20_CAMERA_HAL=torch (BoardConfig.mk): the camera provider of the torch-only camera HAL camera.q20.
+  android.hardware.camera.provider@2.4-service installs no VINTF fragment of its own, and this build enforces the
+  manifest (PRODUCT_ENFORCE_VINTF_MANIFEST_OVERRIDE in device.mk), so without the declaration the camera service
+  would never find the provider. "legacy/0" is the instance name the service registers (its service.cpp).
+-->
+<manifest version="1.0" type="device">
+    <hal format="hidl">
+        <name>android.hardware.camera.provider</name>
+        <transport>hwbinder</transport>
+        <version>2.4</version>
+        <interface>
+            <name>ICameraProvider</name>
+            <instance>legacy/0</instance>
+        </interface>
+    </hal>
+</manifest>

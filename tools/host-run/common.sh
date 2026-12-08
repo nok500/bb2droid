@@ -20,7 +20,7 @@
 # later cannot carry typed passwords or network identifiers.
 #
 # Wait helper: a plain `sleep` is not available in every host shell setup, so we sleep through
-# python3.
+# python3. serial_send passes one line to the serial watcher (serial-cmd.sh, serial-push.sh).
 
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 HERE=$REPO/tools/host-run
@@ -36,6 +36,26 @@ HOST=${BB2DROID_HOST_DIR:-$REPO/tools/host-run/out/state}
 mkdir -p "$HOST"
 
 nap() { python3 -c "import time; time.sleep($1)"; }
+
+# Hand one line to the serial watcher: serial_send <line> [limit s, default 120].
+# Waits until the watcher has taken the previous line, then puts the new one in $HOST/cmd.txt in
+# one step (written under another name, then hard-linked), so the watcher never reads it half
+# written and no other writer replaces it. Returns 1 when the file was not free within the limit:
+# the watcher is not running, or it is waiting for the port.
+serial_send() {
+	_ss_tmp=$HOST/cmd.txt.$$
+	printf '%s\n' "$1" > "$_ss_tmp" || return 1
+	_ss_end=$(($(date +%s) + ${2:-120}))
+	until ln "$_ss_tmp" "$HOST/cmd.txt" 2>/dev/null; do
+		if [ "$(date +%s)" -ge "$_ss_end" ]; then
+			rm -f "$_ss_tmp"
+			return 1
+		fi
+		nap 0.15
+	done
+	rm -f "$_ss_tmp"
+	nap 0.9
+}
 
 need_ssh() {
 	[ -n "$RSSH" ] && [ -x "$RSSH" ] && return 0

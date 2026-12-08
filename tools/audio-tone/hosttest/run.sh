@@ -11,8 +11,9 @@
 #      (-DAUDIO_TONE_HOST): once plain, with its device folder pointed at a scratch folder, and
 #      once with the simulated sound card of fake-alsa.c.
 #   3. check.py: the samples of gen (count, interleaving, every sample against the ideal tone,
-#      level, frequency, fades, determinism, a pinned sha256), refusals, and play, info and ctl
-#      against the simulated card and against plain files. See check.py for the list.
+#      level, frequency, fades, determinism, a pinned sha256), refusals, and play, record, info
+#      and ctl against the simulated card and against plain files (record: the WAV file and
+#      every level against the samples the card delivered). See check.py for the list.
 #   4. The ARM build: when the NDK is there, build.sh runs first (it builds twice and compares);
 #      otherwise an existing out/audio-tone is checked as it is. ELF checks: 32-bit ARM, static,
 #      no interpreter, no dynamic section.

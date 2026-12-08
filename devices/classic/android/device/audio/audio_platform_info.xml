@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SPDX-License-Identifier: Apache-2.0
+  Copyright The bb2droid Authors
+
+  BlackBerry Classic (Q20): platform table of the CAF audio HAL (audio.primary.msm8960,
+  Q20_AUDIO_HAL=caf). Installed as /vendor/etc/audio_platform_info.xml; read once by
+  platform_info_init() in hal/platform_info.c. The HAL also starts without this file (it then
+  keeps its built-in table); the file only narrows what the HAL may do on this card.
+
+  pcm_ids: the card has one PCM device, 0 (front end MultiMedia1), with a playback and a capture
+    direction. Only the use case of the primary output (USECASE_AUDIO_PLAYBACK_DEEP_BUFFER, out,
+    48 kHz) may open its playback side, and only the use case of the primary input
+    (USECASE_AUDIO_RECORD, in) its capture side. Every other use case gets -1, so the HAL refuses
+    it before it opens anything ("Invalid PCM device id" for an output, "Could not find PCM
+    device id" for an input), also if a later kernel gives the card more PCM devices: no voice,
+    in-call recording, VoIP, offload, FM, HFP, multi-channel, low-latency, compressed or proxy
+    stream.
+  device_names: the codec devices the HAL may pick besides the two that have paths use those
+    paths, so they play from the speaker or record from the handset microphone instead of
+    opening a front end without a back end:
+      outputs (earpiece, wired headset or headphones, the speaker with left and right swapped)
+        -> "speaker";
+      mono inputs (the speaker microphone that the HAL picks for apps in communication mode
+        while the speaker plays, voice recognition, camcorder; each with its echo and noise
+        variants) -> "handset-mic".
+    The audio policy offers only the speaker and the built-in microphone, mono, anyway. Two-
+    channel and dual-microphone devices are deliberately left without an alias: if the HAL ever
+    picked one, no back end would be connected and the capture would fail to start instead of
+    recording with a channel layout nobody has tested. Remove an alias when that device gets
+    paths of its own.
+  acdb_ids: none. No calibration library is shipped; the HAL loads libacdbloader only if it is
+    present and starts without it.
+-->
+<audio_platform_info>
+    <pcm_ids>
+        <usecase name="USECASE_AUDIO_PLAYBACK_DEEP_BUFFER" type="out" id="0" />
+        <usecase name="USECASE_AUDIO_PLAYBACK_DEEP_BUFFER" type="in" id="-1" />
+        <usecase name="USECASE_AUDIO_PLAYBACK_LOW_LATENCY" type="out" id="-1" />
+        <usecase name="USECASE_AUDIO_PLAYBACK_LOW_LATENCY" type="in" id="-1" />
+        <usecase name="USECASE_AUDIO_PLAYBACK_MULTI_CH" type="out" id="-1" />
+        <usecase name="USECASE_AUDIO_PLAYBACK_MULTI_CH" type="in" id="-1" />
+        <usecase name="USECASE_AUDIO_PLAYBACK_OFFLOAD" type="out" id="-1" />
+        <usecase name="USECASE_AUDIO_PLAYBACK_OFFLOAD" type="in" id="-1" />
+        <usecase name="USECASE_AUDIO_RECORD" type="out" id="-1" />
+        <usecase name="USECASE_AUDIO_RECORD" type="in" id="0" />
+        <usecase name="USECASE_AUDIO_RECORD_COMPRESS" type="out" id="-1" />
+        <usecase name="USECASE_AUDIO_RECORD_COMPRESS" type="in" id="-1" />
+        <usecase name="USECASE_AUDIO_RECORD_LOW_LATENCY" type="out" id="-1" />
+        <usecase name="USECASE_AUDIO_RECORD_LOW_LATENCY" type="in" id="-1" />
+        <usecase name="USECASE_AUDIO_PLAYBACK_FM" type="out" id="-1" />
+        <usecase name="USECASE_AUDIO_PLAYBACK_FM" type="in" id="-1" />
+        <usecase name="USECASE_AUDIO_HFP_SCO" type="out" id="-1" />
+        <usecase name="USECASE_AUDIO_HFP_SCO" type="in" id="-1" />
+        <usecase name="USECASE_AUDIO_HFP_SCO_WB" type="out" id="-1" />
+        <usecase name="USECASE_AUDIO_HFP_SCO_WB" type="in" id="-1" />
+        <usecase name="USECASE_VOICE_CALL" type="out" id="-1" />
+        <usecase name="USECASE_VOICE_CALL" type="in" id="-1" />
+        <usecase name="USECASE_VOICE2_CALL" type="out" id="-1" />
+        <usecase name="USECASE_VOICE2_CALL" type="in" id="-1" />
+        <usecase name="USECASE_VOLTE_CALL" type="out" id="-1" />
+        <usecase name="USECASE_VOLTE_CALL" type="in" id="-1" />
+        <usecase name="USECASE_QCHAT_CALL" type="out" id="-1" />
+        <usecase name="USECASE_QCHAT_CALL" type="in" id="-1" />
+        <usecase name="USECASE_VOWLAN_CALL" type="out" id="-1" />
+        <usecase name="USECASE_VOWLAN_CALL" type="in" id="-1" />
+        <usecase name="USECASE_COMPRESS_VOIP_CALL" type="out" id="-1" />
+        <usecase name="USECASE_COMPRESS_VOIP_CALL" type="in" id="-1" />
+        <usecase name="USECASE_INCALL_REC_UPLINK" type="out" id="-1" />
+        <usecase name="USECASE_INCALL_REC_UPLINK" type="in" id="-1" />
+        <usecase name="USECASE_INCALL_REC_DOWNLINK" type="out" id="-1" />
+        <usecase name="USECASE_INCALL_REC_DOWNLINK" type="in" id="-1" />
+        <usecase name="USECASE_INCALL_REC_UPLINK_AND_DOWNLINK" type="out" id="-1" />
+        <usecase name="USECASE_INCALL_REC_UPLINK_AND_DOWNLINK" type="in" id="-1" />
+        <usecase name="USECASE_INCALL_REC_UPLINK_COMPRESS" type="out" id="-1" />
+        <usecase name="USECASE_INCALL_REC_UPLINK_COMPRESS" type="in" id="-1" />
+        <usecase name="USECASE_INCALL_REC_DOWNLINK_COMPRESS" type="out" id="-1" />
+        <usecase name="USECASE_INCALL_REC_DOWNLINK_COMPRESS" type="in" id="-1" />
+        <usecase name="USECASE_INCALL_REC_UPLINK_AND_DOWNLINK_COMPRESS" type="out" id="-1" />
+        <usecase name="USECASE_INCALL_REC_UPLINK_AND_DOWNLINK_COMPRESS" type="in" id="-1" />
+        <usecase name="USECASE_INCALL_MUSIC_UPLINK" type="out" id="-1" />
+        <usecase name="USECASE_INCALL_MUSIC_UPLINK" type="in" id="-1" />
+        <usecase name="USECASE_INCALL_MUSIC_UPLINK2" type="out" id="-1" />
+        <usecase name="USECASE_INCALL_MUSIC_UPLINK2" type="in" id="-1" />
+        <usecase name="USECASE_AUDIO_SPKR_CALIB_RX" type="out" id="-1" />
+        <usecase name="USECASE_AUDIO_SPKR_CALIB_RX" type="in" id="-1" />
+        <usecase name="USECASE_AUDIO_SPKR_CALIB_TX" type="out" id="-1" />
+        <usecase name="USECASE_AUDIO_SPKR_CALIB_TX" type="in" id="-1" />
+        <usecase name="USECASE_AUDIO_PLAYBACK_AFE_PROXY" type="out" id="-1" />
+        <usecase name="USECASE_AUDIO_PLAYBACK_AFE_PROXY" type="in" id="-1" />
+        <usecase name="USECASE_AUDIO_RECORD_AFE_PROXY" type="out" id="-1" />
+        <usecase name="USECASE_AUDIO_RECORD_AFE_PROXY" type="in" id="-1" />
+    </pcm_ids>
+    <device_names>
+        <device name="SND_DEVICE_OUT_HANDSET" alias="speaker" />
+        <device name="SND_DEVICE_OUT_SPEAKER_REVERSE" alias="speaker" />
+        <device name="SND_DEVICE_OUT_HEADPHONES" alias="speaker" />
+        <device name="SND_DEVICE_OUT_SPEAKER_AND_HEADPHONES" alias="speaker" />
+        <device name="SND_DEVICE_IN_SPEAKER_MIC" alias="handset-mic" />
+        <device name="SND_DEVICE_IN_SPEAKER_MIC_AEC" alias="handset-mic" />
+        <device name="SND_DEVICE_IN_SPEAKER_MIC_NS" alias="handset-mic" />
+        <device name="SND_DEVICE_IN_SPEAKER_MIC_AEC_NS" alias="handset-mic" />
+        <device name="SND_DEVICE_IN_VOICE_REC_MIC" alias="handset-mic" />
+        <device name="SND_DEVICE_IN_VOICE_REC_MIC_NS" alias="handset-mic" />
+        <device name="SND_DEVICE_IN_CAMCORDER_MIC" alias="handset-mic" />
+    </device_names>
+</audio_platform_info>

@@ -1,0 +1,1752 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: Q20: camera power and sensor ID probe (q20_cam=on)
+
+A first step towards the cameras: power one camera the way BB10 does,
+read the sensor's identification over I2C, and power it down again.
+No CSI receiver, VFE or V4L2 device is set up.
+
+The power sequences follow BB10's camera platform and sensor
+libraries (their code run in an emulator and read) and the camera
+finder samples of the phone:
+- rear (S5K3H7 or OV8835 at 0x10, TI DRV201 lens driver at 0x0E):
+  reset low, CAM_1V8_EN (TLMM 22) high, RPM requests for L16
+  (2.825 V) and L12 (1.25 V), CAMCLK1 at 16 MHz on TLMM 4 function 2,
+  reset (TLMM 25) high, 5 ms (BB10: none for the S5K3H7, 5 ms for the
+  OV8835); power-down: reset low, rails off, MCLK off, TLMM 22 low;
+- front (A2030 = Aptina MT9D015 at 0x36): reset (TLMM 1) low, 1 ms,
+  TLMM 22 high, L16, CAMCLK0 at 16 MHz on TLMM 5 function 1, reset
+  high 1 ms, low 2 ms, high 5 ms; power-down: reset low, 5 ms, L16
+  off, MCLK off, TLMM 22 low.
+The other camera's reset is held low, as the finder saw.  The RPM
+words are BB10's (L16_0/1 0x00AB1B28 0x0010012C, L12_0/1 0x009312D0 0;
+closed: 0x00800000 0x00100000 and 0x00800000 0), one regulator per
+request, the answer polled as board-q20-clkmeas.c does.  CAMCLK MD/NS
+must hold BB10's 16 MHz values; only the CC enable bits are written.
+
+With q20_cam=on the boot only prepares: GSBI4 is checked as BB10 left
+it and registered as I2C adapter 4 at 100 kHz (shared mode, the pins
+never driven), the camera pins, CAMCLK0/1, the RPM words and the PMIC
+enable bits of L12/L16 are read, and /proc/q20_cam (root) is created.
+Nothing is powered until "echo probe rear" or "echo probe front" is
+written to it; cat shows the result and every step with its time.
+
+A probe is refused unless everything is found as BB10 leaves it with
+the cameras closed.  It is limited to 2 s powered (an hrtimer at 3 s
+and the panic notifier switch the pins and MCLK off), stops at the
+first failed step, refuses after a missing or unexpected RPM answer
+until the next boot, and is refused during reboot and suspend.  The
+I2C side is one function that sends a register pointer from a fixed
+table and reads; no sensor or DRV201 register is written.  TLMM 2, 3
+and 91 are never accessed.  Only the test configuration can select
+the option.
+---
+ arch/arm/mach-msm/Kconfig            |   21 +
+ arch/arm/mach-msm/Makefile           |    1 +
+ arch/arm/mach-msm/board-q20-camera.c | 1652 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 1674 insertions(+)
+ create mode 100644 arch/arm/mach-msm/board-q20-camera.c
+
+diff --git a/arch/arm/mach-msm/Kconfig b/arch/arm/mach-msm/Kconfig
+index ba8d3e7..99717a6 100644
+--- a/arch/arm/mach-msm/Kconfig
++++ b/arch/arm/mach-msm/Kconfig
+@@ -1529,6 +1529,27 @@ config Q20_TORCH
+ 	  torch only: visible only with the test initramfs built in.  See
+ 	  arch/arm/mach-msm/board-q20-torch.c.
+ 
++config Q20_CAMERA_PROBE
++	bool "Q20: camera power and sensor ID probe (test aid)"
++	depends on INITRAMFS_SOURCE="/src/q20-initramfs-test/initramfs.list"
++	depends on MACH_BB_CLASSIC && ARCH_MSM8960 && I2C_QUP && MSM_SSBI
++	help
++	  Builds board-q20-camera.c.  With q20_cam=on on the command line it
++	  checks the camera I2C bus (GSBI4) as BB10 left it and registers it
++	  as adapter 4, reads the camera pins, CAMCLK0/1, the RPM words of
++	  L12/L16 and their PMIC enable bits, and creates /proc/q20_cam
++	  (root).  Nothing is powered at boot.
++
++	  "echo probe rear" or "echo probe front" to /proc/q20_cam runs
++	  BB10's power-up of that camera (TLMM 22, RPM requests for L16 and,
++	  rear, L12 with BB10's words, CAMCLK at 16 MHz with BB10's MD/NS,
++	  the reset pin), reads the sensor's ID over I2C, and powers down
++	  again in BB10's order.  Powered at most 2 s; a timer, the panic
++	  notifier, reboot and suspend end or refuse it.  TLMM 2, 3 and 91
++	  are never accessed; no CSI, VFE or V4L2 device.  For bringing up
++	  the cameras only: visible only with the test initramfs built in.
++	  See arch/arm/mach-msm/board-q20-camera.c.
++
+ endif
+ 
+ config MSM_STACKED_MEMORY
+diff --git a/arch/arm/mach-msm/Makefile b/arch/arm/mach-msm/Makefile
+index 099bbee..451b046 100644
+--- a/arch/arm/mach-msm/Makefile
++++ b/arch/arm/mach-msm/Makefile
+@@ -360,6 +360,7 @@ obj-$(CONFIG_Q20_AUDIO_PROBE) += board-q20-audio.o
+ obj-$(CONFIG_Q20_IDLE) += board-q20-idle.o
+ obj-$(CONFIG_Q20_GSBI8_I2C) += board-q20-gsbi8.o
+ obj-$(CONFIG_Q20_TORCH) += board-q20-torch.o
++obj-$(CONFIG_Q20_CAMERA_PROBE) += board-q20-camera.o
+ 
+ CFLAGS_msm_vibrator.o += -Idrivers/staging/android
+ CFLAGS_board-9615.o += -Idrivers/usb/gadget
+diff --git a/arch/arm/mach-msm/board-q20-camera.c b/arch/arm/mach-msm/board-q20-camera.c
+new file mode 100644
+index 0000000..6070207
+--- /dev/null
++++ b/arch/arm/mach-msm/board-q20-camera.c
+@@ -0,0 +1,1652 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright The bb2droid Authors */
++/*
++ * BlackBerry Classic (Q20): camera power and sensor ID probe
++ * (CONFIG_Q20_CAMERA_PROBE, test configuration only).
++ *
++ *   q20_cam=off   (default) nothing is read or written
++ *   q20_cam=on    at boot: prepare only (below); power only on request
++ *
++ * What BB10 does, from its camera stack and the camera finder (the BB10
++ * phone in four phases: quiet, rear viewfinder, front viewfinder, closed):
++ *   - CAM_1V8_EN, TLMM 22, a GPIO output BB10 keeps low; high for either
++ *     camera (the sensors' 1.8 V I/O);
++ *   - resets, active low: rear TLMM 25, front TLMM 1; input with pull-down
++ *     while closed; the other camera's reset is driven low while one runs;
++ *   - MCLK 16 MHz: rear TLMM 4 function 2 (CAMCLK1), front TLMM 5 function
++ *     1 (CAMCLK0), both 4 mA.  CAMCLK MD 0x1F9, NS 0xFA00C002 (PLL8 / 4 x
++ *     1/6) are left programmed by BB10; CC goes 0x80 -> 0xA5 (M/N counter,
++ *     root, branch) while a camera runs;
++ *   - rails by RPM request, BB10's words (request = acknowledge in every
++ *     sample):
++ *       L12 (rear, 1.25 V)     L12_0 (155) 0x009312D0, L12_1 (156) 0
++ *       L16 (both, 2.825 V)    L16_0 (163) 0x00AB1B28, L16_1 (164) 0x0010012C
++ *     and with the cameras closed L12_0 0x00800000, L12_1 0, L16_0
++ *     0x00800000, L16_1 0x00100000.  PM8922 control registers (SSBI) 0x0C4
++ *     (L12) 0x54 -> 0xD4 and 0x0CC (L16) 0x7A -> 0xDA: bit 7 is the enable;
++ *   - sensor I2C on GSBI4 (TLMM 20 SDA, 21 SCL, function 1): rear S5K3H7
++ *     (16-bit register 0x0000 = 0x3087, also 0x0032) or OV8835 (0x300A/
++ *     0x300B = 0x88/0x30, read 350 us after the S5K3H7 try), both at 7-bit
++ *     0x10, with a TI DRV201 voice coil driver at 0x0E (no ID register;
++ *     STATUS at 0x05); front A2030 (Aptina MT9D015) at 0x36 (16-bit
++ *     register 0x3000 = 0x1501).  BB10 opens the bus at 400 kHz for the
++ *     rear and at 100 kHz for the front's first accesses; this file uses
++ *     100 kHz throughout.
++ *   Power-up, as BB10's camera platform library (libCameraPlatform_asic_AF)
++ *   and sensor libraries do it (their code run in an emulator and read):
++ *   pins set up, CAM_1V8_EN high, the rails (rear L16 + L12, front L16),
++ *   MCLK at 16 MHz, with no delay between them.  Rear: reset low before,
++ *   high once MCLK runs, then none (S5K3H7) or 5 ms (OV8835) before the ID
++ *   read.  Front: reset low 1 ms before the rest, then after MCLK high
++ *   1 ms, low 2 ms, high 5 ms.  Power-down: reset low (front: then 5 ms;
++ *   OV8835: 50 us after the last I2C), rails off, MCLK off, CAM_1V8_EN low.
++ *   No stream is started here, so there is no stream-off and no lens
++ *   landing.  The other camera's reset is held low, as the finder shows.
++ *
++ * q20_cam=on, at boot (late_initcall), nothing is powered:
++ *   - GSBI4 is checked as BB10 left it and registered as I2C adapter 4 at
++ *     100 kHz (i2c-qup, QUP 0x16380000, IRQ SPI 153): TLMM 20/21 on
++ *     function 1, QUP MD/NS at BB10's 24 MHz (0x000100fb, 0x00fc005b),
++ *     PLL8 running (no vote is written), the AHB branch starts, GSBI4_CTRL
++ *     carries I2C (protocol 2, or 6).  i2c-qup runs in GSBI shared mode, so
++ *     GSBI4_CTRL is never written; the pins are never driven (the
++ *     config_gpio hook does nothing).  0x10, 0x36 and 0x0E are claimed, so
++ *     i2c-dev refuses them without I2C_SLAVE_FORCE;
++ *   - the camera pins (TLMM 1, 4, 5, 20, 21, 22, 25), CAMCLK0/1, the RPM
++ *     request and acknowledge words of L12/L16 and the PMIC control
++ *     registers of L12/L16 are read and logged, and judged against what
++ *     BB10 leaves with the cameras closed;
++ *   - /proc/q20_cam (root only).
++ *
++ * Power is applied only by a write to /proc/q20_cam:
++ *   echo probe rear > /proc/q20_cam     or     echo probe front > ...
++ * runs the power-up table of that camera (q20_cam_up_rear/front below:
++ * one action per row, the delay after it), reads the sensor identification
++ * (rear: S5K3H7, then OV8835, then the DRV201's STATUS; front: A2030), runs
++ * the power-down table of that camera (q20_cam_down_rear/front) and logs
++ * every step.  cat /proc/q20_cam shows the last result with the step times;
++ * "read" reads the state again (no write).  The tables hold BB10's order
++ * and delays; the one deliberate difference is 5 ms after the rear reset
++ * release for both rear sensors (BB10: S5K3H7 none, OV8835 5 ms).  After
++ * each rail request the PMIC enable bit is polled (at most 20 ms), a check
++ * BB10 does not make; it adds no fixed delay.
++ *
++ * A probe is refused unless everything is found as BB10 leaves it with the
++ * cameras closed: TLMM 22 a GPIO output at 0, the reset and MCLK pins GPIO
++ * inputs, CAMCLK0/1 off with BB10's MD/NS, PLL8 running, the RPM words of
++ * L12/L16 the closed ones above (request and acknowledge), the PMIC enable
++ * bits of L12/L16 clear, no RPM answer waiting.  Then:
++ *   - every action checks a 2 s limit from the first power step; past it
++ *     the remaining steps are skipped and the power-down runs.  An hrtimer
++ *     at 3 s switches the pins and MCLK off from interrupt context if the
++ *     probe has not powered down by then (rails stay for the probe thread);
++ *   - any failed step skips to the power-down;
++ *   - the panic notifier does the same as the 3 s timer (no RPM request:
++ *     the reset that follows a panic ends the rails); reboot and power off
++ *     wait for a running probe (it powers down) and refuse new ones;
++ *     suspend refuses probes until resume.
++ *
++ * Writes, all of them:
++ *   - TLMM: GPIO_IN_OUT (output value) of TLMM 22, 25 and 1; GPIO_CFG of
++ *     TLMM 25, 1 (GPIO output, 2 mA, no pull), 4 (function 2, 4 mA) and 5
++ *     (function 1, 4 mA), and back to the value found at the start of the
++ *     probe.  Through q20_cam_pin_set() and q20_cam_pin_cfg() alone, by
++ *     index into q20_cam_pins[].  TLMM 2 (headset chip reset), 3 (flash
++ *     strobe) and 91 are never accessed;
++ *   - MMCC: CAMCLK0_CC or CAMCLK1_CC bits 5, 2 and 0 (M/N, root, branch),
++ *     set in that order and cleared in the reverse order; MD and NS are
++ *     never written (they must hold BB10's 16 MHz values);
++ *   - RPM: the request words of L12_0/1 or L16_0/1 (only the words of
++ *     q20_cam_rails[]: BB10's open and closed words), REQ_SEL_0..2 (the
++ *     selector of that one regulator), REQ_CTX_0 = 1 (active set), APCS IPC
++ *     bit 2 (MSM_APCS_GCC_BASE + 8), then ACK_SEL_0..2 and ACK_CTX_0 = 0 as
++ *     rpm.c does after reading an answer.  One regulator per request, the
++ *     answer polled for 500 ms as board-q20-clkmeas.c does for the
++ *     multimedia fabric.  No answer, or an answer that is not this
++ *     request's: no RPM request until the next boot (a rail switched on may
++ *     then stay on until that boot).  Rejected, or acknowledged with other
++ *     words: no further switch-on until the next boot (switch-offs go on);
++ *   - I2C: only q20_cam_i2c_read(), which sends the register pointer of
++ *     one entry of q20_cam_reads[] and reads (a write message followed by a
++ *     read message); no register is written in a sensor or in the DRV201;
++ *   - GSBI4: the QUP clock's enable bits and MD/NS rate fields with the
++ *     values they hold (i2c-qup), HCLK_CTL bit 4 (briefly at boot, then by
++ *     i2c-qup), the QUP block's own registers.
++ * Never written: CAMCLK MD/NS, CSI, VFE, any footswitch, a PMIC register
++ * (SSBI is read only: the model, 0x0C4 and 0x0CC), any other RPM resource,
++ * GSBI4_CTRL, PLL votes.  No CSI receiver, VFE or V4L2 device is set up.
++ *
++ * Hidden unless the test initramfs is built in.
++ */
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/device.h>
++#include <linux/platform_device.h>
++#include <linux/delay.h>
++#include <linux/clkdev.h>
++#include <linux/io.h>
++#include <linux/err.h>
++#include <linux/ioport.h>
++#include <linux/string.h>
++#include <linux/mutex.h>
++#include <linux/ratelimit.h>
++#include <linux/hrtimer.h>
++#include <linux/ktime.h>
++#include <linux/jiffies.h>
++#include <linux/notifier.h>
++#include <linux/reboot.h>
++#include <linux/suspend.h>
++#include <linux/i2c.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/uaccess.h>
++#include <linux/msm_ssbi.h>
++
++#include <asm/mach-types.h>
++#include <mach/board.h>
++#include <mach/irqs.h>
++#include <mach/msm_iomap.h>
++#include <mach/clk-provider.h>
++#include <mach/q20_rails.h>
++
++#include "clock-local.h"
++
++/* ======================================================================== */
++/* Constants                                                                */
++/* ======================================================================== */
++
++/* GSBI4, the sensors' I2C bus (clock-8960.c, devices-8960.c). */
++#define Q20_CAM_GSBI		4
++#define Q20_CAM_GSBI4_PHYS	0x16300000
++#define Q20_CAM_QUP_PHYS	0x16380000
++#define Q20_CAM_SDA		20
++#define Q20_CAM_SCL		21
++#define Q20_CAM_I2C_HZ		100000		/* BB10: the front's first accesses; 400 kHz later */
++#define Q20_CAM_CC(off)		(MSM_CLK_CTL_BASE + (off))
++#define Q20_CAM_HCLK_CTL	Q20_CAM_CC(0x29C0 + 0x20 * (Q20_CAM_GSBI - 1))	/* 0x2A20 */
++#define Q20_CAM_QUP_MD		Q20_CAM_CC(0x29C8 + 0x20 * (Q20_CAM_GSBI - 1))	/* 0x2A28 */
++#define Q20_CAM_QUP_NS		Q20_CAM_CC(0x29CC + 0x20 * (Q20_CAM_GSBI - 1))	/* 0x2A2C */
++#define Q20_CAM_GSBI_RESET	Q20_CAM_CC(0x29DC + 0x20 * (Q20_CAM_GSBI - 1))	/* 0x2A3C */
++#define Q20_CAM_HALT		Q20_CAM_CC(0x2FD0)	/* CLK_HALT_CFPB_STATEB */
++#define Q20_CAM_QUP_HALT_BIT	24	/* clock-8960.c gsbi4_qup_clk */
++#define Q20_CAM_P_HALT_BIT	27	/* clock-8960.c gsbi4_p_clk */
++#define Q20_CAM_PLL8_STATUS	Q20_CAM_CC(0x3158)
++#define Q20_CAM_PLL_ENA_SC0	Q20_CAM_CC(0x34C0)
++#define Q20_CAM_PLL8_VOTE	BIT(8)
++#define Q20_CAM_PLL8_ACTIVE	BIT(16)
++#define Q20_CAM_HCLK_EN		BIT(4)
++#define Q20_CAM_QUP_RATE	24000000
++#define Q20_CAM_QUP_MD_BB10	0x000100fb	/* F_GSBI_QUP(24000000, pll8, 4, 1, 4) */
++#define Q20_CAM_QUP_NS_BB10	0x00fc005b
++#define Q20_CAM_QUP_NS_MASK	0x00ff007f
++
++/* TLMM (gpio-msm-v2.c layout) */
++#define Q20_CAM_TLMM_CFG(n)	(MSM_TLMM_BASE + 0x1000 + 0x10 * (n))
++#define Q20_CAM_TLMM_IO(n)	(MSM_TLMM_BASE + 0x1004 + 0x10 * (n))
++#define Q20_CAM_CFG_FUNC(c)	(((c) >> 2) & 0xf)
++#define Q20_CAM_CFG_OE		BIT(9)
++#define Q20_CAM_CFG_JUDGED	0x23C		/* function and output enable */
++#define Q20_CAM_IO_IN		BIT(0)
++#define Q20_CAM_IO_OUT		BIT(1)
++/* GPIO_CFG: pull b1:0 (1 down), function b5:2, drive b8:6 (mA / 2 - 1), OE b9 */
++#define Q20_CAM_CFG(func, ma, oe, pull)	\
++	(((oe) ? Q20_CAM_CFG_OE : 0) | ((((ma) / 2) - 1) << 6) | ((func) << 2) | (pull))
++#define Q20_CAM_CFG_KEEP	0xFFFF		/* GPIO_CFG of this pin is never written */
++
++/* MMCC: CAMCLKn (clock-8960.c CLK_CAM) */
++#define Q20_CAM_MM(off)		(MSM_MMSS_CLK_CTL_BASE + (off))
++#define Q20_CAM_DBG_BUS_VEC_I	0x1E8		/* CAMCLK halt bits (clock-8960.c) */
++#define Q20_CAM_CC_BRANCH	BIT(0)
++#define Q20_CAM_CC_ROOT		BIT(2)
++#define Q20_CAM_CC_MND		BIT(5)
++#define Q20_CAM_CC_ON		(Q20_CAM_CC_BRANCH | Q20_CAM_CC_ROOT | Q20_CAM_CC_MND)
++#define Q20_CAM_CC_MODE_MASK	0xC0
++#define Q20_CAM_CC_MODE		0x80		/* dual edge M/N, as CC(6, n) */
++#define Q20_CAM_MCLK_MD		0x000001F9	/* M 1, N 6 */
++#define Q20_CAM_MCLK_NS		0xFA00C002	/* PLL8 / 4, M/N: 16 MHz */
++
++/* RPM message RAM (msm8960_rpm_data, rpm-8960.h) and the IPC register */
++#define Q20_CAM_RPM(off)	(MSM_RPM_BASE + (off))
++#define Q20_CAM_RPM_REQ(id)	Q20_CAM_RPM(0x600 + 4 * (id))
++#define Q20_CAM_RPM_ACK(id)	Q20_CAM_RPM(0xA00 + 4 * (id))
++#define Q20_CAM_RPM_CTRL(n)	Q20_CAM_RPM(0x400 + 4 * (n))
++#define Q20_CAM_RPM_REQ_CTX_0	3
++#define Q20_CAM_RPM_REQ_SEL_0	11
++#define Q20_CAM_RPM_ACK_CTX_0	15
++#define Q20_CAM_RPM_ACK_SEL_0	23
++#define Q20_CAM_RPM_SEL_WORDS	3		/* SEL_LAST 84 */
++#define Q20_CAM_RPM_CTX_SET_0	BIT(0)
++#define Q20_CAM_RPM_REJECTED	BIT(31)
++#define Q20_CAM_RPM_IPC		(MSM_APCS_GCC_BASE + 0x008)
++#define Q20_CAM_RPM_IPC_VAL	4		/* msm8960_rpm_data.ipc_rpm_val */
++#define Q20_CAM_RPM_WAIT_US	500000
++#define Q20_CAM_PMIC_EN		BIT(7)
++#define Q20_CAM_PMIC_WAIT_MS	20
++
++/* Limits */
++#define Q20_CAM_POWER_MS	2000	/* no power step and no read after this */
++#define Q20_CAM_BACKSTOP_MS	3000	/* pins and MCLK off from the timer */
++#define Q20_CAM_GAP_MS		1000	/* between the end of one probe and the next */
++
++enum { Q20_CAM_REAR, Q20_CAM_FRONT, Q20_CAM_NCAMS };
++static const char * const q20_cam_name[Q20_CAM_NCAMS] = { "rear", "front" };
++
++/* ======================================================================== */
++/* The tables                                                               */
++/* ======================================================================== */
++
++/* The TLMM pins this file writes, by index.  Nothing else in the TLMM. */
++enum {
++	Q20_CAM_PIN_IO,			/* TLMM 22 CAM_1V8_EN, high = on */
++	Q20_CAM_PIN_RST_REAR,		/* TLMM 25, active low */
++	Q20_CAM_PIN_RST_FRONT,		/* TLMM 1, active low */
++	Q20_CAM_PIN_MCLK_REAR,		/* TLMM 4, function 2 = CAMCLK1 */
++	Q20_CAM_PIN_MCLK_FRONT,		/* TLMM 5, function 1 = CAMCLK0 */
++	Q20_CAM_NPINS
++};
++
++struct q20_cam_pin {
++	u16 pin;
++	u16 cfg_on;	/* GPIO_CFG while in use, or Q20_CAM_CFG_KEEP */
++};
++
++static const struct q20_cam_pin q20_cam_pins[Q20_CAM_NPINS] = {
++	[Q20_CAM_PIN_IO]	 = { 22, Q20_CAM_CFG_KEEP },
++	[Q20_CAM_PIN_RST_REAR]	 = { 25, Q20_CAM_CFG(0, 2, 1, 0) },	/* 0x200 */
++	[Q20_CAM_PIN_RST_FRONT]	 = {  1, Q20_CAM_CFG(0, 2, 1, 0) },	/* 0x200 */
++	[Q20_CAM_PIN_MCLK_REAR]	 = {  4, Q20_CAM_CFG(2, 4, 1, 0) },	/* 0x248 */
++	[Q20_CAM_PIN_MCLK_FRONT] = {  5, Q20_CAM_CFG(1, 4, 1, 0) },	/* 0x244 */
++};
++static const char * const q20_cam_pin_name[Q20_CAM_NPINS] = {
++	"CAM_1V8_EN", "rear reset", "front reset", "rear MCLK", "front MCLK",
++};
++/* GPIO_CFG function and OE as BB10 leaves them closed: 22 an output, the others inputs. */
++static const u16 q20_cam_pin_closed[Q20_CAM_NPINS] = { Q20_CAM_CFG_OE, 0, 0, 0, 0 };
++
++static const u8 q20_cam_rst[Q20_CAM_NCAMS] = { Q20_CAM_PIN_RST_REAR, Q20_CAM_PIN_RST_FRONT };
++static const u8 q20_cam_mclk_pin[Q20_CAM_NCAMS] = { Q20_CAM_PIN_MCLK_REAR, Q20_CAM_PIN_MCLK_FRONT };
++
++/* CAMCLK registers (MMCC offsets) and the halt bit in DBG_BUS_VEC_I. */
++static const struct { u16 cc, md, ns, halt; const char *name; } q20_cam_mclk[Q20_CAM_NCAMS] = {
++	[Q20_CAM_REAR]  = { 0x154, 0x158, 0x15C, 16, "CAMCLK1" },
++	[Q20_CAM_FRONT] = { 0x140, 0x144, 0x148, 15, "CAMCLK0" },
++};
++
++/* The rails: the only RPM requests this file makes, with BB10's words only. */
++enum { Q20_CAM_L16, Q20_CAM_L12, Q20_CAM_NRAILS };
++
++struct q20_cam_rail {
++	u32 sel;	/* MSM_RPM_8960_SEL_PM8921_Lnn */
++	u32 id[2];	/* MSM_RPM_8960_ID_PM8921_Lnn_0, _1 */
++	u32 on[2];	/* BB10's words while a camera that uses the rail runs */
++	u32 off[2];	/* BB10's words with the cameras closed */
++	u32 pmic;	/* PM8922 control register, bit 7 enable (read over SSBI) */
++};
++
++static const struct q20_cam_rail q20_cam_rails[Q20_CAM_NRAILS] = {
++	[Q20_CAM_L16] = { 53, { 163, 164 }, { 0x00AB1B28, 0x0010012C }, { 0x00800000, 0x00100000 }, 0x0CC },
++	[Q20_CAM_L12] = { 49, { 155, 156 }, { 0x009312D0, 0x00000000 }, { 0x00800000, 0x00000000 }, 0x0C4 },
++};
++static const char * const q20_cam_rail_name[Q20_CAM_NRAILS] = { "L16", "L12" };
++
++/* The only I2C transfers: a register pointer, then a read.  BB10's detect order. */
++enum {
++	Q20_CAM_RD_S5K3H7,		/* rear, 0x0000: 0x3087 (or 0x0032) */
++	Q20_CAM_RD_OV8835_H,		/* rear, 0x300A: 0x88, 350 us after the S5K3H7 try */
++	Q20_CAM_RD_OV8835_L,		/* rear, 0x300B: 0x30 */
++	Q20_CAM_RD_VCM,			/* rear, DRV201 STATUS (it has no ID register) */
++	Q20_CAM_RD_A2030,		/* front, 0x3000: 0x1501 */
++	Q20_CAM_NREADS
++};
++
++struct q20_cam_read {
++	u16 addr;	/* 7-bit */
++	u16 reg;
++	u16 reg_len;	/* bytes of the register pointer */
++	u16 len;	/* bytes read */
++	u16 wait_us;	/* before the first try */
++};
++
++static const struct q20_cam_read q20_cam_reads[Q20_CAM_NREADS] = {
++	[Q20_CAM_RD_S5K3H7]   = { 0x10, 0x0000, 2, 2,   0 },
++	[Q20_CAM_RD_OV8835_H] = { 0x10, 0x300A, 2, 1, 350 },
++	[Q20_CAM_RD_OV8835_L] = { 0x10, 0x300B, 2, 1,   0 },
++	[Q20_CAM_RD_VCM]      = { 0x0E, 0x05,   1, 1,   0 },
++	[Q20_CAM_RD_A2030]    = { 0x36, 0x3000, 2, 2,   0 },
++};
++static const u16 q20_cam_addrs[] = { 0x10, 0x36, 0x0E };
++
++/*
++ * Power-up and power-down, one action per row and the delay after it (us),
++ * as BB10 does it (header).  Power-up of a camera: its table from the top;
++ * any failure or the 2 s limit ends it and that camera's power-down table
++ * runs.  The power-down actions act only on what is on, so a power-down
++ * table is right after any part of a power-up.
++ */
++enum q20_cam_act {
++	Q20_CAM_IO_ON,		/* TLMM 22 high: the 1.8 V I/O switch */
++	Q20_CAM_RESET_LOW,	/* arg camera: its reset pin a GPIO output, low */
++	Q20_CAM_RESET_HIGH,	/* arg camera: reset released */
++	Q20_CAM_RAIL_ON,	/* arg rail: RPM request with BB10's open words, PMIC enable seen */
++	Q20_CAM_MCLK_ON,	/* arg camera: MCLK pin function, CAMCLK at 16 MHz */
++	Q20_CAM_RESETS_LOW,	/* every driven reset pin low */
++	Q20_CAM_MCLK_OFF,	/* every running CAMCLK off, MCLK pins as found */
++	Q20_CAM_RAIL_OFF,	/* arg rail: RPM request with BB10's closed words, if it was asked on */
++	Q20_CAM_IO_OFF,		/* TLMM 22 low */
++	Q20_CAM_PINS_FOUND,	/* reset pins back to the GPIO_CFG and output found */
++	Q20_CAM_WAIT,		/* nothing but the delay */
++	Q20_CAM_NACTS
++};
++static const char * const q20_cam_act_name[Q20_CAM_NACTS] = {
++	"io-on", "reset-low", "reset-high", "rail-on", "mclk-on",
++	"resets-low", "mclk-off", "rail-off", "io-off", "pins-as-found", "wait",
++};
++
++struct q20_cam_step {
++	u8 act, arg;
++	u16 delay_us;
++};
++
++/* S5K3H7 or OV8835: CameraSensorPowerOn (TLMM 22, NPA camera_back, MCLK), then the reset. */
++static const struct q20_cam_step q20_cam_up_rear[] = {
++	{ Q20_CAM_RESET_LOW,  Q20_CAM_FRONT,    0 },	/* the other camera held, as in the finder */
++	{ Q20_CAM_RESET_LOW,  Q20_CAM_REAR,     0 },
++	{ Q20_CAM_IO_ON,      0,                0 },
++	{ Q20_CAM_RAIL_ON,    Q20_CAM_L16,      0 },	/* analog 2.825 V */
++	{ Q20_CAM_RAIL_ON,    Q20_CAM_L12,      0 },	/* core 1.25 V */
++	{ Q20_CAM_MCLK_ON,    Q20_CAM_REAR,     0 },
++	{ Q20_CAM_RESET_HIGH, Q20_CAM_REAR,  5000 },	/* BB10: S5K3H7 none, OV8835 5 ms */
++};
++
++/* A2030: PrePowerOn (reset low, 1 ms), CameraSensorPowerOn, PostPowerOn (the reset pulse). */
++static const struct q20_cam_step q20_cam_up_front[] = {
++	{ Q20_CAM_RESET_LOW,  Q20_CAM_REAR,      0 },	/* the other camera held, as in the finder */
++	{ Q20_CAM_RESET_LOW,  Q20_CAM_FRONT,  1000 },
++	{ Q20_CAM_IO_ON,      0,                 0 },
++	{ Q20_CAM_RAIL_ON,    Q20_CAM_L16,       0 },
++	{ Q20_CAM_MCLK_ON,    Q20_CAM_FRONT,     0 },
++	{ Q20_CAM_RESET_HIGH, Q20_CAM_FRONT,  1000 },
++	{ Q20_CAM_RESET_LOW,  Q20_CAM_FRONT,  2000 },
++	{ Q20_CAM_RESET_HIGH, Q20_CAM_FRONT,  5000 },
++};
++
++/* Rear: 50 us after the last I2C (OV8835), reset low, CameraSensorPowerOff (rails, MCLK, TLMM 22). */
++static const struct q20_cam_step q20_cam_down_rear[] = {
++	{ Q20_CAM_WAIT,       0,             50 },
++	{ Q20_CAM_RESETS_LOW, 0,              0 },
++	{ Q20_CAM_RAIL_OFF,   Q20_CAM_L12,    0 },
++	{ Q20_CAM_RAIL_OFF,   Q20_CAM_L16,    0 },
++	{ Q20_CAM_MCLK_OFF,   0,              0 },
++	{ Q20_CAM_IO_OFF,     0,              0 },
++	{ Q20_CAM_PINS_FOUND, 0,              0 },
++};
++
++/* Front: PrePowerOff (reset low, 5 ms), CameraSensorPowerOff (L16, MCLK, TLMM 22). */
++static const struct q20_cam_step q20_cam_down_front[] = {
++	{ Q20_CAM_RESETS_LOW, 0,           5000 },
++	{ Q20_CAM_RAIL_OFF,   Q20_CAM_L12,    0 },	/* nothing: the front never asks for L12 */
++	{ Q20_CAM_RAIL_OFF,   Q20_CAM_L16,    0 },
++	{ Q20_CAM_MCLK_OFF,   0,              0 },
++	{ Q20_CAM_IO_OFF,     0,              0 },
++	{ Q20_CAM_PINS_FOUND, 0,              0 },
++};
++
++/* ======================================================================== */
++/* State                                                                    */
++/* ======================================================================== */
++
++static bool q20_cam_enabled;
++
++static int __init q20_cam_setup(char *p)
++{
++	if (p && !strcmp(p, "on"))
++		q20_cam_enabled = true;
++	else if (p && !strcmp(p, "off"))
++		q20_cam_enabled = false;
++	else
++		pr_warn("q20: cam: q20_cam=%s ignored: off or on\n", p ? p : "");
++	return 0;
++}
++early_param("q20_cam", q20_cam_setup);
++
++static DEFINE_MUTEX(q20_cam_lock);
++static struct i2c_adapter *q20_cam_adap;
++static bool q20_cam_ready;		/* bus up, /proc made */
++static bool q20_cam_dead;		/* reboot or power off under way */
++static bool q20_cam_asleep;		/* between suspend prepare and post */
++static bool q20_cam_rpm_dead;		/* no RPM request until the next boot */
++static bool q20_cam_rpm_no_on;		/* no switch-on request until the next boot */
++static bool q20_cam_rail_left;		/* a rail may have stayed on */
++static ktime_t q20_cam_last_end;
++static struct hrtimer q20_cam_backstop;
++
++/* What is on now; written by the probe thread (and cleared by the emergency off). */
++static struct {
++	bool powered;			/* between the first power step and the end of the power-down */
++	bool io_on;
++	bool rst_driven[Q20_CAM_NCAMS];
++	bool rst_high[Q20_CAM_NCAMS];
++	bool mclk_on[Q20_CAM_NCAMS];
++	bool rail_asked[Q20_CAM_NRAILS];
++	bool found_saved;
++	u32 found_cfg[Q20_CAM_NPINS];
++	u32 found_io[Q20_CAM_NPINS];
++	ktime_t t0;
++} q20_cam_pw;
++
++/* As read at boot and at the last read. */
++struct q20_cam_snap {
++	u32 cfg[Q20_CAM_NPINS], io[Q20_CAM_NPINS];
++	u32 bus_cfg[2], bus_io[2];
++	u32 cc[Q20_CAM_NCAMS], md[Q20_CAM_NCAMS], ns[Q20_CAM_NCAMS], dbg_i;
++	u32 rpm_ver, req[Q20_CAM_NRAILS][2], ack[Q20_CAM_NRAILS][2], ack_ctx;
++	int pmic_rc;
++	u8 pmic[Q20_CAM_NRAILS];
++	u32 pll8;
++};
++static struct q20_cam_snap q20_cam_boot, q20_cam_now;
++static char q20_cam_judged[160] = "-";
++static char q20_cam_bus_state[112] = "not set up";
++static char q20_cam_bus_found[224];
++static char q20_cam_state[96] = "off (q20_cam=on to use the probe)";
++
++static struct {
++	int cam;
++	int rc;
++	char verdict[200];
++	ktime_t when;
++	s64 powered_us;
++	char steps[3072];
++	int len;
++} q20_cam_last = { .cam = -1 };
++
++static struct {
++	unsigned long probes, refused, steps, rpm_requests, rpm_failed, reads,
++		read_errors, refused_writes, backstops, log_dropped;
++} q20_cam_st;
++
++static DEFINE_RATELIMIT_STATE(q20_cam_rs, 10 * HZ, 40);
++#define q20_cam_log(fmt, ...)						\
++	do {								\
++		if (__ratelimit(&q20_cam_rs))				\
++			pr_info("q20: cam: " fmt "\n", ##__VA_ARGS__);	\
++		else							\
++			q20_cam_st.log_dropped++;			\
++	} while (0)
++
++/* One line in the log and in the step list of the last probe. */
++static __printf(1, 2) void q20_cam_note(const char *fmt, ...)
++{
++	char line[200];
++	va_list ap;
++	s64 us = q20_cam_pw.powered ?
++		ktime_to_us(ktime_sub(ktime_get(), q20_cam_pw.t0)) : -1;
++
++	va_start(ap, fmt);
++	vsnprintf(line, sizeof(line), fmt, ap);
++	va_end(ap);
++	if (us >= 0)
++		q20_cam_log("+%lld us %s", us, line);
++	else
++		q20_cam_log("%s", line);
++	if (q20_cam_last.len >= (int)sizeof(q20_cam_last.steps) - 1)
++		return;
++	if (us >= 0)
++		q20_cam_last.len += scnprintf(q20_cam_last.steps + q20_cam_last.len,
++					      sizeof(q20_cam_last.steps) - q20_cam_last.len,
++					      "  +%7lld us  %s\n", us, line);
++	else
++		q20_cam_last.len += scnprintf(q20_cam_last.steps + q20_cam_last.len,
++					      sizeof(q20_cam_last.steps) - q20_cam_last.len,
++					      "  %s\n", line);
++}
++
++/* ======================================================================== */
++/* Pins, clocks, PMIC                                                       */
++/* ======================================================================== */
++
++static u32 q20_cam_pin_cfg_rd(int i)
++{
++	return __raw_readl(Q20_CAM_TLMM_CFG(q20_cam_pins[i].pin));
++}
++
++static u32 q20_cam_pin_io_rd(int i)
++{
++	return __raw_readl(Q20_CAM_TLMM_IO(q20_cam_pins[i].pin));
++}
++
++/* The only GPIO_IN_OUT write: the output value of TLMM 22, 25 or 1. */
++static noinline int q20_cam_pin_set(int i, int level)
++{
++	if (i != Q20_CAM_PIN_IO && i != Q20_CAM_PIN_RST_REAR && i != Q20_CAM_PIN_RST_FRONT) {
++		q20_cam_st.refused_writes++;
++		pr_err_ratelimited("q20: cam: output write to pin index %d refused\n", i);
++		return -EPERM;
++	}
++	__raw_writel(level ? Q20_CAM_IO_OUT : 0, Q20_CAM_TLMM_IO(q20_cam_pins[i].pin));
++	mb();
++	return 0;
++}
++
++/* The only GPIO_CFG write: the table's value, or the value found at the start of the probe. */
++static noinline int q20_cam_pin_cfg(int i, u32 cfg)
++{
++	if (i < Q20_CAM_PIN_RST_REAR || i >= Q20_CAM_NPINS ||
++	    (cfg != q20_cam_pins[i].cfg_on &&
++	     !(q20_cam_pw.found_saved && cfg == q20_cam_pw.found_cfg[i]))) {
++		q20_cam_st.refused_writes++;
++		pr_err_ratelimited("q20: cam: GPIO_CFG 0x%x for pin index %d refused\n", cfg, i);
++		return -EPERM;
++	}
++	__raw_writel(cfg, Q20_CAM_TLMM_CFG(q20_cam_pins[i].pin));
++	mb();
++	return 0;
++}
++
++/* PM8922 register over SSBI (board-q20-tft.c's controller); read only. */
++static int q20_cam_pmic_rd(u16 addr, u8 *v)
++{
++	struct device *d = q20_rails_ssbi_get();
++	u8 model = 0;
++	int rc;
++
++	if (!d)
++		return -ENODEV;
++	rc = msm_ssbi_read(d, Q20_PM_MODEL, &model, 1);
++	if (!rc && model != Q20_PM_MODEL_PM8922)
++		rc = -EIO;
++	if (!rc)
++		rc = msm_ssbi_read(d, addr, v, 1);
++	put_device(d);
++	return rc;
++}
++
++static void q20_cam_snapshot(struct q20_cam_snap *s)
++{
++	int i, j;
++
++	memset(s, 0, sizeof(*s));
++	for (i = 0; i < Q20_CAM_NPINS; i++) {
++		s->cfg[i] = q20_cam_pin_cfg_rd(i);
++		s->io[i] = q20_cam_pin_io_rd(i);
++	}
++	s->bus_cfg[0] = __raw_readl(Q20_CAM_TLMM_CFG(Q20_CAM_SDA));
++	s->bus_cfg[1] = __raw_readl(Q20_CAM_TLMM_CFG(Q20_CAM_SCL));
++	s->bus_io[0] = __raw_readl(Q20_CAM_TLMM_IO(Q20_CAM_SDA));
++	s->bus_io[1] = __raw_readl(Q20_CAM_TLMM_IO(Q20_CAM_SCL));
++	for (i = 0; i < Q20_CAM_NCAMS; i++) {
++		s->cc[i] = readl_relaxed(Q20_CAM_MM(q20_cam_mclk[i].cc));
++		s->md[i] = readl_relaxed(Q20_CAM_MM(q20_cam_mclk[i].md));
++		s->ns[i] = readl_relaxed(Q20_CAM_MM(q20_cam_mclk[i].ns));
++	}
++	s->dbg_i = readl_relaxed(Q20_CAM_MM(Q20_CAM_DBG_BUS_VEC_I));
++	s->pll8 = readl_relaxed(Q20_CAM_PLL8_STATUS);
++	s->rpm_ver = __raw_readl(Q20_CAM_RPM(0));
++	for (i = 0; i < Q20_CAM_NRAILS; i++)
++		for (j = 0; j < 2; j++) {
++			s->req[i][j] = __raw_readl(Q20_CAM_RPM_REQ(q20_cam_rails[i].id[j]));
++			s->ack[i][j] = __raw_readl(Q20_CAM_RPM_ACK(q20_cam_rails[i].id[j]));
++		}
++	s->ack_ctx = __raw_readl(Q20_CAM_RPM_CTRL(Q20_CAM_RPM_ACK_CTX_0));
++	s->pmic_rc = 0;
++	for (i = 0; i < Q20_CAM_NRAILS && !s->pmic_rc; i++)
++		s->pmic_rc = q20_cam_pmic_rd(q20_cam_rails[i].pmic, &s->pmic[i]);
++}
++
++/* Everything as BB10 leaves it with the cameras closed?  The reason in q20_cam_judged. */
++static bool q20_cam_judge(const struct q20_cam_snap *s)
++{
++	char *w = q20_cam_judged;
++	size_t n = sizeof(q20_cam_judged);
++	int i, j;
++
++	for (i = 0; i < Q20_CAM_NPINS; i++)
++		if ((s->cfg[i] & Q20_CAM_CFG_JUDGED) != q20_cam_pin_closed[i]) {
++			snprintf(w, n, "TLMM %u (%s) GPIO_CFG 0x%x: not as BB10 leaves it closed",
++				 q20_cam_pins[i].pin, q20_cam_pin_name[i], s->cfg[i]);
++			return false;
++		}
++	if (s->io[Q20_CAM_PIN_IO] & Q20_CAM_IO_OUT) {
++		snprintf(w, n, "TLMM 22 (CAM_1V8_EN) is driven high: the 1.8 V switch is on");
++		return false;
++	}
++	for (i = 0; i < Q20_CAM_NCAMS; i++) {
++		if (s->md[i] != Q20_CAM_MCLK_MD || s->ns[i] != Q20_CAM_MCLK_NS) {
++			snprintf(w, n, "%s MD 0x%x NS 0x%x: not BB10's 16 MHz (0x%x, 0x%x)",
++				 q20_cam_mclk[i].name, s->md[i], s->ns[i],
++				 Q20_CAM_MCLK_MD, Q20_CAM_MCLK_NS);
++			return false;
++		}
++		if ((s->cc[i] & Q20_CAM_CC_ON) ||
++		    (s->cc[i] & Q20_CAM_CC_MODE_MASK) != Q20_CAM_CC_MODE) {
++			snprintf(w, n, "%s CC 0x%x: running or not set up as BB10 leaves it (0x80)",
++				 q20_cam_mclk[i].name, s->cc[i]);
++			return false;
++		}
++	}
++	if (!(s->pll8 & Q20_CAM_PLL8_ACTIVE)) {
++		snprintf(w, n, "PLL8 not active (0x%x): the MCLK source; no vote is written here", s->pll8);
++		return false;
++	}
++	if (s->rpm_ver != 3) {
++		snprintf(w, n, "RPM version %u, not 3", s->rpm_ver);
++		return false;
++	}
++	for (i = 0; i < Q20_CAM_NRAILS; i++)
++		for (j = 0; j < 2; j++)
++			if (s->req[i][j] != q20_cam_rails[i].off[j] ||
++			    s->ack[i][j] != q20_cam_rails[i].off[j]) {
++				snprintf(w, n, "RPM %s_%d request 0x%08x ack 0x%08x: not BB10's closed word 0x%08x",
++					 q20_cam_rail_name[i], j, s->req[i][j], s->ack[i][j],
++					 q20_cam_rails[i].off[j]);
++				return false;
++			}
++	if (s->pmic_rc) {
++		snprintf(w, n, "PMIC not read over SSBI (%d)", s->pmic_rc);
++		return false;
++	}
++	for (i = 0; i < Q20_CAM_NRAILS; i++)
++		if (s->pmic[i] & Q20_CAM_PMIC_EN) {
++			snprintf(w, n, "%s is on (PMIC 0x%03x = 0x%02x)", q20_cam_rail_name[i],
++				 q20_cam_rails[i].pmic, s->pmic[i]);
++			return false;
++		}
++	snprintf(w, n, "as BB10 leaves it with the cameras closed");
++	return true;
++}
++
++/* ======================================================================== */
++/* RPM                                                                      */
++/* ======================================================================== */
++
++/*
++ * One request for one rail with the words of q20_cam_rails[] (on: BB10's
++ * open words, off: its closed words), as msm_rpm_set_exclusive_noirq() of
++ * rpm.c, polled.  The only RPM write of this file.
++ */
++static noinline int q20_cam_rpm_send(int rail, bool on)
++{
++	const struct q20_cam_rail *r = &q20_cam_rails[rail];
++	const u32 *w = on ? r->on : r->off;
++	u32 sel[Q20_CAM_RPM_SEL_WORDS] = { 0 }, ack_sel[Q20_CAM_RPM_SEL_WORDS];
++	u32 ack_ctx = 0, ack0, ack1;
++	ktime_t t0, end;
++	bool sel_ok = true;
++	int i, rc = 0;
++
++	if (rail < 0 || rail >= Q20_CAM_NRAILS || r->sel / 32 >= Q20_CAM_RPM_SEL_WORDS)
++		return -EINVAL;
++	if (q20_cam_rpm_dead) {
++		q20_cam_note("RPM %s %s not sent: an earlier request got no clean answer (none until the next boot)",
++			     q20_cam_rail_name[rail], on ? "on" : "off");
++		return -EIO;
++	}
++	if (on && q20_cam_rpm_no_on) {
++		q20_cam_note("RPM %s on not sent: an earlier switch-on was rejected or answered with other words",
++			     q20_cam_rail_name[rail]);
++		return -EPERM;
++	}
++	if (__raw_readl(Q20_CAM_RPM(0)) != 3)
++		return -ENODEV;
++	ack_ctx = __raw_readl(Q20_CAM_RPM_CTRL(Q20_CAM_RPM_ACK_CTX_0));
++	if (ack_ctx) {
++		q20_cam_note("RPM %s %s not sent: ACK_CTX_0 0x%08x, an answer is waiting that is not this file's",
++			     q20_cam_rail_name[rail], on ? "on" : "off", ack_ctx);
++		return -EBUSY;
++	}
++	sel[r->sel / 32] = BIT(r->sel % 32);
++	q20_cam_st.rpm_requests++;
++	__raw_writel(w[0], Q20_CAM_RPM_REQ(r->id[0]));
++	__raw_writel(w[1], Q20_CAM_RPM_REQ(r->id[1]));
++	for (i = 0; i < Q20_CAM_RPM_SEL_WORDS; i++)
++		__raw_writel(sel[i], Q20_CAM_RPM_CTRL(Q20_CAM_RPM_REQ_SEL_0 + i));
++	__raw_writel(Q20_CAM_RPM_CTX_SET_0, Q20_CAM_RPM_CTRL(Q20_CAM_RPM_REQ_CTX_0));
++	mb();
++	t0 = ktime_get();
++	__raw_writel(Q20_CAM_RPM_IPC_VAL, Q20_CAM_RPM_IPC);
++	mb();
++	end = ktime_add_us(t0, Q20_CAM_RPM_WAIT_US);
++	for (;;) {
++		ack_ctx = __raw_readl(Q20_CAM_RPM_CTRL(Q20_CAM_RPM_ACK_CTX_0));
++		if (ack_ctx || ktime_to_ns(ktime_get()) > ktime_to_ns(end))
++			break;
++		usleep_range(50, 100);
++	}
++	if (!ack_ctx) {
++		q20_cam_rpm_dead = true;
++		q20_cam_st.rpm_failed++;
++		q20_cam_note("RPM %s %s (0x%08x 0x%08x): NO ANSWER in %d ms; no RPM request until the next boot",
++			     q20_cam_rail_name[rail], on ? "on" : "off", w[0], w[1],
++			     Q20_CAM_RPM_WAIT_US / 1000);
++		return -ETIMEDOUT;
++	}
++	for (i = 0; i < Q20_CAM_RPM_SEL_WORDS; i++) {
++		ack_sel[i] = __raw_readl(Q20_CAM_RPM_CTRL(Q20_CAM_RPM_ACK_SEL_0 + i));
++		if (ack_sel[i] != sel[i])
++			sel_ok = false;
++	}
++	ack0 = __raw_readl(Q20_CAM_RPM_ACK(r->id[0]));
++	ack1 = __raw_readl(Q20_CAM_RPM_ACK(r->id[1]));
++	if ((ack_ctx & ~Q20_CAM_RPM_REJECTED) != Q20_CAM_RPM_CTX_SET_0 || !sel_ok) {
++		/* not the answer to this request: left where it is */
++		q20_cam_rpm_dead = true;
++		q20_cam_st.rpm_failed++;
++		q20_cam_note("RPM %s %s: UNEXPECTED ANSWER ACK_CTX_0 0x%08x ACK_SEL 0x%08x 0x%08x 0x%08x (left in place); no RPM request until the next boot",
++			     q20_cam_rail_name[rail], on ? "on" : "off", ack_ctx,
++			     ack_sel[0], ack_sel[1], ack_sel[2]);
++		return -EPROTO;
++	}
++	for (i = 0; i < Q20_CAM_RPM_SEL_WORDS; i++)
++		__raw_writel(0, Q20_CAM_RPM_CTRL(Q20_CAM_RPM_ACK_SEL_0 + i));
++	__raw_writel(0, Q20_CAM_RPM_CTRL(Q20_CAM_RPM_ACK_CTX_0));
++	mb();
++	if (ack_ctx & Q20_CAM_RPM_REJECTED) {
++		rc = -ENOSPC;
++	} else if (ack0 != w[0] || ack1 != w[1]) {
++		rc = -EBADMSG;
++	}
++	if (rc) {
++		q20_cam_rpm_no_on = true;
++		q20_cam_st.rpm_failed++;
++	}
++	q20_cam_note("RPM %s %s: request 0x%08x 0x%08x, %s after %lld us, ack words 0x%08x 0x%08x%s",
++		     q20_cam_rail_name[rail], on ? "on" : "off", w[0], w[1],
++		     rc == -ENOSPC ? "REJECTED" : "acknowledged",
++		     ktime_to_us(ktime_sub(ktime_get(), t0)), ack0, ack1,
++		     rc == -EBADMSG ? " (NOT the words sent)" : "");
++	return rc;
++}
++
++/* Waits until the rail's PMIC enable bit reads @on; the time in ms, or a negative error. */
++static int q20_cam_pmic_wait(int rail, bool on, u8 *v)
++{
++	int ms, rc;
++
++	for (ms = 0; ms <= Q20_CAM_PMIC_WAIT_MS; ms++) {
++		rc = q20_cam_pmic_rd(q20_cam_rails[rail].pmic, v);
++		if (rc)
++			return rc;
++		if (!!(*v & Q20_CAM_PMIC_EN) == on)
++			return ms;
++		usleep_range(1000, 1100);
++	}
++	return -ETIMEDOUT;
++}
++
++/* ======================================================================== */
++/* The actions                                                              */
++/* ======================================================================== */
++
++static void q20_cam_mclk_switch(int cam, bool on)
++{
++	void __iomem *cc = Q20_CAM_MM(q20_cam_mclk[cam].cc);
++	u32 v = readl_relaxed(cc);
++
++	if (on) {
++		/* clock-local.c __rcg_clk_enable_reg order: M/N counter, root, branch */
++		writel_relaxed(v | Q20_CAM_CC_MND, cc);
++		writel_relaxed(v | Q20_CAM_CC_MND | Q20_CAM_CC_ROOT, cc);
++		writel_relaxed(v | Q20_CAM_CC_ON, cc);
++	} else {
++		writel_relaxed(v & ~Q20_CAM_CC_BRANCH, cc);
++		writel_relaxed(v & ~(Q20_CAM_CC_BRANCH | Q20_CAM_CC_ROOT), cc);
++		writel_relaxed(v & ~Q20_CAM_CC_ON, cc);
++	}
++	mb();
++}
++
++static int q20_cam_act(const struct q20_cam_step *s)
++{
++	int cam = s->arg, rail = s->arg, pin, rc = 0, i, ms;
++	u32 md, ns;
++	u8 v = 0;
++
++	switch (s->act) {
++	case Q20_CAM_IO_ON:
++		rc = q20_cam_pin_set(Q20_CAM_PIN_IO, 1);
++		if (!rc)
++			q20_cam_pw.io_on = true;
++		q20_cam_note("io-on: TLMM 22 high (in/out 0x%x)", q20_cam_pin_io_rd(Q20_CAM_PIN_IO));
++		break;
++	case Q20_CAM_RESET_LOW:
++		if (cam >= Q20_CAM_NCAMS)
++			return -EINVAL;
++		pin = q20_cam_rst[cam];
++		rc = q20_cam_pin_set(pin, 0);
++		if (!rc && !q20_cam_pw.rst_driven[cam]) {
++			rc = q20_cam_pin_cfg(pin, q20_cam_pins[pin].cfg_on);
++			if (!rc)
++				q20_cam_pw.rst_driven[cam] = true;
++		}
++		if (!rc)
++			q20_cam_pw.rst_high[cam] = false;
++		q20_cam_note("reset-low %s: TLMM %u output low (cfg 0x%x in/out 0x%x)",
++			     q20_cam_name[cam], q20_cam_pins[pin].pin,
++			     q20_cam_pin_cfg_rd(pin), q20_cam_pin_io_rd(pin));
++		break;
++	case Q20_CAM_RESET_HIGH:
++		if (cam >= Q20_CAM_NCAMS)
++			return -EINVAL;
++		pin = q20_cam_rst[cam];
++		if (!q20_cam_pw.rst_driven[cam])
++			return -EINVAL;
++		rc = q20_cam_pin_set(pin, 1);
++		if (!rc)
++			q20_cam_pw.rst_high[cam] = true;
++		q20_cam_note("reset-high %s: TLMM %u released (in/out 0x%x)", q20_cam_name[cam],
++			     q20_cam_pins[pin].pin, q20_cam_pin_io_rd(pin));
++		break;
++	case Q20_CAM_RAIL_ON:
++		if (rail >= Q20_CAM_NRAILS)
++			return -EINVAL;
++		q20_cam_pw.rail_asked[rail] = true;
++		rc = q20_cam_rpm_send(rail, true);
++		if (rc == -EBUSY || rc == -EPERM || rc == -ENODEV || rc == -EIO || rc == -EINVAL)
++			q20_cam_pw.rail_asked[rail] = false;	/* nothing was sent */
++		if (rc)
++			break;
++		ms = q20_cam_pmic_wait(rail, true, &v);
++		q20_cam_note("rail-on %s: PMIC 0x%03x = 0x%02x %s", q20_cam_rail_name[rail],
++			     q20_cam_rails[rail].pmic, v,
++			     ms >= 0 ? "enabled" : "NOT enabled within 20 ms");
++		if (ms < 0)
++			rc = ms;
++		break;
++	case Q20_CAM_MCLK_ON:
++		if (cam >= Q20_CAM_NCAMS)
++			return -EINVAL;
++		md = readl_relaxed(Q20_CAM_MM(q20_cam_mclk[cam].md));
++		ns = readl_relaxed(Q20_CAM_MM(q20_cam_mclk[cam].ns));
++		if (md != Q20_CAM_MCLK_MD || ns != Q20_CAM_MCLK_NS) {
++			q20_cam_note("mclk-on %s: MD 0x%x NS 0x%x are not BB10's 16 MHz: refused",
++				     q20_cam_mclk[cam].name, md, ns);
++			return -EINVAL;
++		}
++		rc = q20_cam_pin_cfg(q20_cam_mclk_pin[cam], q20_cam_pins[q20_cam_mclk_pin[cam]].cfg_on);
++		if (rc)
++			break;
++		q20_cam_pw.mclk_on[cam] = true;
++		q20_cam_mclk_switch(cam, true);
++		udelay(10);
++		q20_cam_note("mclk-on %s: TLMM %u cfg 0x%x, CC 0x%x (16 MHz), halt bit %u = %u",
++			     q20_cam_mclk[cam].name, q20_cam_pins[q20_cam_mclk_pin[cam]].pin,
++			     q20_cam_pin_cfg_rd(q20_cam_mclk_pin[cam]),
++			     readl_relaxed(Q20_CAM_MM(q20_cam_mclk[cam].cc)), q20_cam_mclk[cam].halt,
++			     !!(readl_relaxed(Q20_CAM_MM(Q20_CAM_DBG_BUS_VEC_I)) &
++				BIT(q20_cam_mclk[cam].halt)));
++		break;
++	case Q20_CAM_RESETS_LOW:
++		for (i = 0; i < Q20_CAM_NCAMS; i++) {
++			if (!q20_cam_pw.rst_driven[i] || !q20_cam_pw.rst_high[i])
++				continue;
++			rc |= q20_cam_pin_set(q20_cam_rst[i], 0);
++			q20_cam_pw.rst_high[i] = false;
++			q20_cam_note("resets-low: %s reset TLMM %u low", q20_cam_name[i],
++				     q20_cam_pins[q20_cam_rst[i]].pin);
++		}
++		break;
++	case Q20_CAM_MCLK_OFF:
++		for (i = 0; i < Q20_CAM_NCAMS; i++) {
++			if (!q20_cam_pw.mclk_on[i])
++				continue;
++			q20_cam_mclk_switch(i, false);
++			rc |= q20_cam_pin_cfg(q20_cam_mclk_pin[i], q20_cam_pw.found_cfg[q20_cam_mclk_pin[i]]);
++			q20_cam_pw.mclk_on[i] = false;
++			q20_cam_note("mclk-off %s: CC 0x%x, TLMM %u cfg 0x%x", q20_cam_mclk[i].name,
++				     readl_relaxed(Q20_CAM_MM(q20_cam_mclk[i].cc)),
++				     q20_cam_pins[q20_cam_mclk_pin[i]].pin,
++				     q20_cam_pin_cfg_rd(q20_cam_mclk_pin[i]));
++		}
++		break;
++	case Q20_CAM_RAIL_OFF:
++		if (rail >= Q20_CAM_NRAILS)
++			return -EINVAL;
++		if (!q20_cam_pw.rail_asked[rail])
++			break;
++		rc = q20_cam_rpm_send(rail, false);
++		if (rc && rc != -ENOSPC && rc != -EBADMSG) {
++			/* not sent, or no clean answer */
++			q20_cam_rail_left = true;
++			q20_cam_note("rail-off %s: NOT released (%d); it may stay on until the next restart",
++				     q20_cam_rail_name[rail], rc);
++			break;
++		}
++		q20_cam_pw.rail_asked[rail] = false;	/* answered; the PMIC says what it did */
++		ms = q20_cam_pmic_wait(rail, false, &v);
++		q20_cam_note("rail-off %s: PMIC 0x%03x = 0x%02x %s", q20_cam_rail_name[rail],
++			     q20_cam_rails[rail].pmic, v,
++			     ms >= 0 ? "disabled" : "STILL ENABLED after 20 ms");
++		if (ms < 0) {
++			q20_cam_rail_left = true;
++			rc = ms;
++		}
++		break;
++	case Q20_CAM_IO_OFF:
++		if (!q20_cam_pw.io_on)
++			break;
++		rc = q20_cam_pin_set(Q20_CAM_PIN_IO, 0);
++		q20_cam_pw.io_on = false;
++		q20_cam_note("io-off: TLMM 22 low (in/out 0x%x)", q20_cam_pin_io_rd(Q20_CAM_PIN_IO));
++		break;
++	case Q20_CAM_PINS_FOUND:
++		for (i = 0; i < Q20_CAM_NCAMS; i++) {
++			pin = q20_cam_rst[i];
++			if (!q20_cam_pw.rst_driven[i])
++				continue;
++			rc |= q20_cam_pin_set(pin, !!(q20_cam_pw.found_io[pin] & Q20_CAM_IO_OUT));
++			rc |= q20_cam_pin_cfg(pin, q20_cam_pw.found_cfg[pin]);
++			q20_cam_pw.rst_driven[i] = false;
++			q20_cam_note("pins-as-found: %s reset TLMM %u cfg 0x%x in/out 0x%x",
++				     q20_cam_name[i], q20_cam_pins[pin].pin,
++				     q20_cam_pin_cfg_rd(pin), q20_cam_pin_io_rd(pin));
++		}
++		break;
++	case Q20_CAM_WAIT:
++		break;
++	default:
++		return -EINVAL;
++	}
++	return rc;
++}
++
++static void q20_cam_delay(unsigned int us)
++{
++	if (us >= 20000)
++		msleep(us / 1000);
++	else if (us)
++		usleep_range(us, us + us / 8 + 50);
++}
++
++static bool q20_cam_late(void)
++{
++	return ktime_to_ms(ktime_sub(ktime_get(), q20_cam_pw.t0)) >= Q20_CAM_POWER_MS;
++}
++
++/* No lock, no sleep, no RPM: from the backstop timer and the panic notifier. */
++static noinline void q20_cam_emergency(void)
++{
++	int i;
++
++	for (i = 0; i < Q20_CAM_NCAMS; i++) {
++		if (q20_cam_pw.rst_driven[i])
++			__raw_writel(0, Q20_CAM_TLMM_IO(q20_cam_pins[q20_cam_rst[i]].pin));
++		if (q20_cam_pw.mclk_on[i])
++			__raw_writel(readl_relaxed(Q20_CAM_MM(q20_cam_mclk[i].cc)) & ~Q20_CAM_CC_ON,
++				     Q20_CAM_MM(q20_cam_mclk[i].cc));
++	}
++	if (q20_cam_pw.io_on)
++		__raw_writel(0, Q20_CAM_TLMM_IO(q20_cam_pins[Q20_CAM_PIN_IO].pin));
++	mb();
++}
++
++static enum hrtimer_restart q20_cam_backstop_fn(struct hrtimer *t)
++{
++	if (q20_cam_pw.powered) {
++		q20_cam_st.backstops++;
++		q20_cam_emergency();
++		pr_err("q20: cam: still powered %d ms after the first step: resets low, MCLK off, TLMM 22 low from the timer (rails left to the probe)\n",
++		       Q20_CAM_BACKSTOP_MS);
++	}
++	return HRTIMER_NORESTART;
++}
++
++static int q20_cam_run(const struct q20_cam_step *tab, int n, bool up)
++{
++	int i, rc;
++
++	for (i = 0; i < n; i++) {
++		if (up && q20_cam_late()) {
++			q20_cam_note("%d ms limit reached before step %d (%s): power-down",
++				     Q20_CAM_POWER_MS, i + 1, q20_cam_act_name[tab[i].act]);
++			return -ETIME;
++		}
++		q20_cam_st.steps++;
++		rc = q20_cam_act(&tab[i]);
++		if (rc && up) {
++			q20_cam_note("step %d (%s) failed (%d): power-down", i + 1,
++				     q20_cam_act_name[tab[i].act], rc);
++			return rc;
++		}
++		q20_cam_delay(tab[i].delay_us);
++	}
++	return 0;
++}
++
++static void q20_cam_power_down(int cam)
++{
++	if (cam == Q20_CAM_FRONT)
++		q20_cam_run(q20_cam_down_front, ARRAY_SIZE(q20_cam_down_front), false);
++	else
++		q20_cam_run(q20_cam_down_rear, ARRAY_SIZE(q20_cam_down_rear), false);
++	hrtimer_cancel(&q20_cam_backstop);
++	q20_cam_last.powered_us = ktime_to_us(ktime_sub(ktime_get(), q20_cam_pw.t0));
++	q20_cam_note("powered down after %lld us%s", q20_cam_last.powered_us,
++		     q20_cam_rail_left ? "; a rail may still be on (see above)" : "");
++	q20_cam_pw.powered = false;
++	q20_cam_pw.found_saved = false;
++	q20_cam_last_end = ktime_get();
++}
++
++/* ======================================================================== */
++/* Identification                                                           */
++/* ======================================================================== */
++
++/* The only I2C transfer of this file: one entry of q20_cam_reads[]. */
++static noinline int q20_cam_i2c_read(int r, u8 *buf)
++{
++	const struct q20_cam_read *rd = &q20_cam_reads[r];
++	u8 ptr[2] = { rd->reg >> 8, rd->reg & 0xff };
++	struct i2c_msg msg[2] = {
++		{ .addr = rd->addr, .len = rd->reg_len, .buf = ptr + 2 - rd->reg_len },
++		{ .addr = rd->addr, .flags = I2C_M_RD, .len = rd->len, .buf = buf },
++	};
++	int rc;
++
++	if (r < 0 || r >= Q20_CAM_NREADS || rd->reg_len < 1 || rd->reg_len > 2 ||
++	    rd->len < 1 || rd->len > 2 || !q20_cam_adap)
++		return -EINVAL;
++	q20_cam_st.reads++;
++	rc = i2c_transfer(q20_cam_adap, msg, 2);
++	if (rc == 2)
++		return 0;
++	q20_cam_st.read_errors++;
++	return rc < 0 ? rc : -EIO;
++}
++
++/* Two tries 5 ms apart; the value, or a negative error. */
++static int q20_cam_id(int r)
++{
++	const struct q20_cam_read *rd = &q20_cam_reads[r];
++	u8 b[2] = { 0, 0 };
++	int t, rc = -EIO, v = 0;
++
++	if (rd->wait_us)
++		usleep_range(rd->wait_us, rd->wait_us + 50);
++	for (t = 0; t < 2; t++) {
++		if (q20_cam_late())
++			return -ETIME;
++		rc = q20_cam_i2c_read(r, b);
++		if (!rc)
++			break;
++		usleep_range(5000, 5500);
++	}
++	if (!rc)
++		v = rd->len == 2 ? (b[0] << 8) | b[1] : b[0];
++	if (rc)
++		q20_cam_note("read 0x%02x reg 0x%0*x: no answer (%d, two tries)", rd->addr,
++			     rd->reg_len * 2, rd->reg, rc);
++	else
++		q20_cam_note("read 0x%02x reg 0x%0*x: 0x%0*x%s", rd->addr, rd->reg_len * 2, rd->reg,
++			     rd->len * 2, v, t ? " (second try)" : "");
++	return rc ? rc : v;
++}
++
++static int q20_cam_identify(int cam, char *out, size_t len)
++{
++	int a, b, c;
++
++	if (cam == Q20_CAM_FRONT) {
++		a = q20_cam_id(Q20_CAM_RD_A2030);
++		if (a == 0x1501) {
++			snprintf(out, len, "front: A2030 (0x3000 = 0x1501 at 0x36)");
++			return 0;
++		}
++		snprintf(out, len, "front: no A2030 (0x36 reg 0x3000: %s%x)",
++			 a < 0 ? "error -" : "0x", a < 0 ? -a : a);
++		return -ENODEV;
++	}
++	a = q20_cam_id(Q20_CAM_RD_S5K3H7);
++	b = q20_cam_id(Q20_CAM_RD_OV8835_H);
++	c = q20_cam_id(Q20_CAM_RD_OV8835_L);
++	/* The DRV201 has no ID register: its STATUS, logged only, says whether 0x0e answers. */
++	q20_cam_id(Q20_CAM_RD_VCM);
++	if (a == 0x3087 || a == 0x0032) {
++		snprintf(out, len, "rear: S5K3H7 (0x0000 = 0x%04x at 0x10)", a);
++	} else if (b == 0x88 && c == 0x30) {
++		snprintf(out, len, "rear: OV8835 (0x300a/0x300b = 0x88/0x30 at 0x10)");
++	} else {
++		snprintf(out, len, "rear: neither S5K3H7 nor OV8835 (0x0000: %s%x, 0x300a: %s%x, 0x300b: %s%x)",
++			 a < 0 ? "error -" : "0x", a < 0 ? -a : a,
++			 b < 0 ? "error -" : "0x", b < 0 ? -b : b,
++			 c < 0 ? "error -" : "0x", c < 0 ? -c : c);
++		return -ENODEV;
++	}
++	return 0;
++}
++
++/* ======================================================================== */
++/* The probe                                                                */
++/* ======================================================================== */
++
++/* Lock held. */
++static int q20_cam_probe(int cam)
++{
++	const struct q20_cam_step *up = cam == Q20_CAM_REAR ? q20_cam_up_rear : q20_cam_up_front;
++	int n = cam == Q20_CAM_REAR ? ARRAY_SIZE(q20_cam_up_rear) : ARRAY_SIZE(q20_cam_up_front);
++	char verdict[200];
++	int i, rc;
++
++	q20_cam_st.probes++;
++	memset(&q20_cam_last, 0, sizeof(q20_cam_last));
++	q20_cam_last.cam = cam;
++	q20_cam_last.when = ktime_get();
++	verdict[0] = 0;
++
++	if (!q20_cam_ready || q20_cam_dead || q20_cam_asleep) {
++		rc = -EBUSY;
++		snprintf(verdict, sizeof(verdict), "refused: %s", !q20_cam_ready ? "no bus" :
++			 q20_cam_dead ? "reboot or power off under way" : "suspend under way");
++		goto refused;
++	}
++	if (q20_cam_last_end.tv64 &&
++	    ktime_to_ms(ktime_sub(ktime_get(), q20_cam_last_end)) < Q20_CAM_GAP_MS) {
++		rc = -EBUSY;
++		snprintf(verdict, sizeof(verdict), "refused: less than %d ms after the last probe",
++			 Q20_CAM_GAP_MS);
++		goto refused;
++	}
++	if (q20_cam_rpm_dead || q20_cam_rail_left) {
++		rc = -EIO;
++		snprintf(verdict, sizeof(verdict), "refused: %s until the next boot",
++			 q20_cam_rpm_dead ? "the RPM did not answer cleanly" : "a rail may have stayed on");
++		goto refused;
++	}
++	if (q20_cam_rpm_no_on) {
++		rc = -EIO;
++		snprintf(verdict, sizeof(verdict), "refused: an earlier switch-on was rejected (until the next boot)");
++		goto refused;
++	}
++	q20_cam_snapshot(&q20_cam_now);
++	if (!q20_cam_judge(&q20_cam_now)) {
++		rc = -EINVAL;
++		snprintf(verdict, sizeof(verdict), "refused: %s", q20_cam_judged);
++		goto refused;
++	}
++	if (q20_cam_now.ack_ctx) {
++		rc = -EBUSY;
++		snprintf(verdict, sizeof(verdict), "refused: an RPM answer is waiting (ACK_CTX_0 0x%08x)",
++			 q20_cam_now.ack_ctx);
++		goto refused;
++	}
++
++	for (i = 0; i < Q20_CAM_NPINS; i++) {
++		q20_cam_pw.found_cfg[i] = q20_cam_now.cfg[i];
++		q20_cam_pw.found_io[i] = q20_cam_now.io[i];
++	}
++	q20_cam_pw.found_saved = true;
++	q20_cam_note("probe %s: found %s", q20_cam_name[cam], q20_cam_judged);
++
++	q20_cam_pw.t0 = ktime_get();
++	q20_cam_pw.powered = true;
++	hrtimer_start(&q20_cam_backstop, ktime_set(Q20_CAM_BACKSTOP_MS / 1000,
++						   (Q20_CAM_BACKSTOP_MS % 1000) * NSEC_PER_MSEC),
++		      HRTIMER_MODE_REL);
++	rc = q20_cam_run(up, n, true);
++	if (!rc)
++		rc = q20_cam_identify(cam, verdict, sizeof(verdict));
++	else
++		snprintf(verdict, sizeof(verdict), "%s: power-up stopped (%d), no read", q20_cam_name[cam], rc);
++	q20_cam_power_down(cam);
++	strlcpy(q20_cam_last.verdict, verdict, sizeof(q20_cam_last.verdict));
++	q20_cam_last.rc = rc;
++	q20_cam_log("probe %s: %s (%d), powered %lld us", q20_cam_name[cam], verdict, rc,
++		    q20_cam_last.powered_us);
++	return rc;
++
++refused:
++	q20_cam_st.refused++;
++	strlcpy(q20_cam_last.verdict, verdict, sizeof(q20_cam_last.verdict));
++	q20_cam_last.rc = rc;
++	q20_cam_log("probe %s %s", q20_cam_name[cam], verdict);
++	return rc;
++}
++
++/* ======================================================================== */
++/* GSBI4                                                                    */
++/* ======================================================================== */
++
++/* Reads only: PLL8 must already run.  No vote is written. */
++static int q20_cam_pll8_enable(struct clk *c)
++{
++	int n;
++
++	for (n = 0; n < 100; n++) {
++		if (readl_relaxed(Q20_CAM_PLL8_STATUS) & Q20_CAM_PLL8_ACTIVE)
++			return 0;
++		udelay(1);
++	}
++	pr_err_ratelimited("q20: cam: PLL8 is not active (status 0x%x, apps vote %d): the bus clock is not started\n",
++			   readl_relaxed(Q20_CAM_PLL8_STATUS),
++			   !!(readl_relaxed(Q20_CAM_PLL_ENA_SC0) & Q20_CAM_PLL8_VOTE));
++	return -ETIMEDOUT;
++}
++
++static struct clk_ops q20_cam_pll8_ops = {
++	.enable = q20_cam_pll8_enable,
++};
++
++static struct clk q20_cam_pll8_clk = {
++	.dbg_name = "q20_cam_pll8_clk",
++	.ops = &q20_cam_pll8_ops,
++	.rate = 384000000,
++	CLK_INIT(q20_cam_pll8_clk),
++};
++
++/* F_GSBI_QUP(24000000, pll8, 4, 1, 4): MD 0x000100fb, NS rate fields 0x00fc005b. */
++static struct clk_freq_tbl q20_cam_clk_tbl_qup[] = {
++	{
++		.freq_hz = Q20_CAM_QUP_RATE,
++		.src_clk = &q20_cam_pll8_clk,
++		.md_val = MD8(16, 1, 0, 4),
++		.ns_val = NS(23, 16, 4, 1, 5, 4, 3, 4, 2, 0, 3),
++	},
++	F_END
++};
++
++static struct rcg_clk q20_cam_gsbi4_qup_clk = {
++	.b = {
++		.ctl_reg = Q20_CAM_QUP_NS,
++		.en_mask = BIT(9),
++		.reset_reg = Q20_CAM_GSBI_RESET,
++		.reset_mask = BIT(0),
++		.halt_reg = Q20_CAM_HALT,
++		.halt_bit = Q20_CAM_QUP_HALT_BIT,
++	},
++	.ns_reg = Q20_CAM_QUP_NS,
++	.md_reg = Q20_CAM_QUP_MD,
++	.root_en_mask = BIT(11),
++	.ns_mask = (BM(23, 16) | BM(6, 0)),
++	.mnd_en_mask = BIT(8),
++	.set_rate = set_rate_mnd,
++	.freq_tbl = q20_cam_clk_tbl_qup,
++	.current_freq = &rcg_dummy_freq,
++	.c = {
++		.dbg_name = "q20_cam_gsbi4_qup_clk",
++		.ops = &clk_ops_rcg,
++		CLK_INIT(q20_cam_gsbi4_qup_clk.c),
++	},
++};
++
++static struct branch_clk q20_cam_gsbi4_p_clk = {
++	.b = {
++		.ctl_reg = Q20_CAM_HCLK_CTL,
++		.en_mask = Q20_CAM_HCLK_EN,
++		.halt_reg = Q20_CAM_HALT,
++		.halt_bit = Q20_CAM_P_HALT_BIT,
++	},
++	.c = {
++		.dbg_name = "q20_cam_gsbi4_p_clk",
++		.ops = &clk_ops_branch,
++		CLK_INIT(q20_cam_gsbi4_p_clk.c),
++	},
++};
++
++static struct clk_lookup q20_cam_lookups[] = {
++	CLK_LOOKUP("core_clk", q20_cam_gsbi4_qup_clk.c, "qup_i2c.4"),
++	CLK_LOOKUP("iface_clk", q20_cam_gsbi4_p_clk.c, "qup_i2c.4"),
++};
++
++/* The pins stay as BB10 set them up; this hook also turns off bus recovery. */
++static void q20_cam_config_gpio(int iface, int config_type)
++{
++}
++
++/* Shared mode: i2c-qup does not take or write GSBI4_CTRL. */
++static struct msm_i2c_platform_data q20_cam_i2c_pdata = {
++	.clk_freq = Q20_CAM_I2C_HZ,
++	.src_clk_rate = Q20_CAM_QUP_RATE,
++	.use_gsbi_shared_mode = 1,
++	.msm_i2c_config_gpio = q20_cam_config_gpio,
++};
++
++static struct resource q20_cam_i2c_resources[] = {
++	{
++		.name	= "qup_phys_addr",
++		.start	= Q20_CAM_QUP_PHYS,
++		.end	= Q20_CAM_QUP_PHYS + 0x1000 - 1,
++		.flags	= IORESOURCE_MEM,
++	},
++	{
++		.name	= "qup_err_intr",
++		.start	= GSBI4_QUP_IRQ,
++		.end	= GSBI4_QUP_IRQ,
++		.flags	= IORESOURCE_IRQ,
++	},
++};
++
++static struct platform_device q20_cam_qup_device = {
++	.name = "qup_i2c",
++	.id = Q20_CAM_GSBI,
++	.num_resources = ARRAY_SIZE(q20_cam_i2c_resources),
++	.resource = q20_cam_i2c_resources,
++	.dev = { .platform_data = &q20_cam_i2c_pdata },
++};
++
++/* Check GSBI4 as BB10 left it and register its QUP as adapter 4. */
++static noinline struct i2c_adapter * __init q20_cam_bus_up(void)
++{
++	u32 hclk = readl_relaxed(Q20_CAM_HCLK_CTL);
++	u32 md = readl_relaxed(Q20_CAM_QUP_MD);
++	u32 ns = readl_relaxed(Q20_CAM_QUP_NS);
++	u32 c_sda = __raw_readl(Q20_CAM_TLMM_CFG(Q20_CAM_SDA));
++	u32 c_scl = __raw_readl(Q20_CAM_TLMM_CFG(Q20_CAM_SCL));
++	int l_sda = __raw_readl(Q20_CAM_TLMM_IO(Q20_CAM_SDA)) & 1;
++	int l_scl = __raw_readl(Q20_CAM_TLMM_IO(Q20_CAM_SCL)) & 1;
++	int pll8 = !!(readl_relaxed(Q20_CAM_PLL8_STATUS) & Q20_CAM_PLL8_ACTIVE);
++	void __iomem *gsbi;
++	struct i2c_adapter *adap;
++	u32 ctrl, prot;
++	int n, rc;
++
++	snprintf(q20_cam_bus_found, sizeof(q20_cam_bus_found),
++		 "HCLK_CTL 0x%x QUP MD 0x%08x NS 0x%08x RESET 0x%x halt 0x%08x PLL8 vote %d active %d SDA TLMM 20 cfg 0x%x level %d SCL TLMM 21 cfg 0x%x level %d",
++		 hclk, md, ns, readl_relaxed(Q20_CAM_GSBI_RESET), readl_relaxed(Q20_CAM_HALT),
++		 !!(readl_relaxed(Q20_CAM_PLL_ENA_SC0) & Q20_CAM_PLL8_VOTE), pll8,
++		 c_sda, l_sda, c_scl, l_scl);
++	pr_info("q20: cam: gsbi4 as found: %s\n", q20_cam_bus_found);
++	if (Q20_CAM_CFG_FUNC(c_sda) != 1 || Q20_CAM_CFG_FUNC(c_scl) != 1) {
++		strlcpy(q20_cam_bus_state, "refused: TLMM 20/21 not on function 1",
++			sizeof(q20_cam_bus_state));
++		return NULL;
++	}
++	if (md != Q20_CAM_QUP_MD_BB10 || (ns & Q20_CAM_QUP_NS_MASK) != Q20_CAM_QUP_NS_BB10) {
++		strlcpy(q20_cam_bus_state, "refused: QUP MD/NS not BB10's 24 MHz",
++			sizeof(q20_cam_bus_state));
++		return NULL;
++	}
++	if (!pll8) {
++		strlcpy(q20_cam_bus_state, "refused: PLL8 not active (no vote is written here)",
++			sizeof(q20_cam_bus_state));
++		return NULL;
++	}
++	if (!l_sda || !l_scl)
++		pr_warn("q20: cam: an idle I2C bus reads 1 on both lines (SDA %d SCL %d)\n", l_sda, l_scl);
++
++	writel_relaxed(hclk | Q20_CAM_HCLK_EN, Q20_CAM_HCLK_CTL);
++	mb();
++	for (n = 0; n < 500; n++) {
++		if (!(readl_relaxed(Q20_CAM_HALT) & BIT(Q20_CAM_P_HALT_BIT)))
++			break;
++		udelay(1);
++	}
++	if (n == 500) {
++		writel_relaxed(hclk, Q20_CAM_HCLK_CTL);
++		mb();
++		strlcpy(q20_cam_bus_state, "refused: AHB branch does not start",
++			sizeof(q20_cam_bus_state));
++		return NULL;
++	}
++	ctrl = 0xffffffff;
++	gsbi = ioremap(Q20_CAM_GSBI4_PHYS, 4);
++	if (gsbi) {
++		ctrl = readl_relaxed(gsbi);
++		iounmap(gsbi);
++	}
++	writel_relaxed(hclk, Q20_CAM_HCLK_CTL);
++	mb();
++	prot = (ctrl >> 4) & 7;
++	pr_info("q20: cam: GSBI4_CTRL as found 0x%x (protocol %u; 2 is I2C, 6 I2C and UART)\n",
++		ctrl, prot);
++	if (ctrl == 0xffffffff || (prot != 2 && prot != 6)) {
++		snprintf(q20_cam_bus_state, sizeof(q20_cam_bus_state),
++			 "refused: GSBI4_CTRL 0x%x does not carry I2C", ctrl);
++		return NULL;
++	}
++	clkdev_add_table(q20_cam_lookups, ARRAY_SIZE(q20_cam_lookups));
++	rc = platform_device_register(&q20_cam_qup_device);
++	if (rc) {
++		snprintf(q20_cam_bus_state, sizeof(q20_cam_bus_state), "refused: qup_i2c.4 = %d", rc);
++		return NULL;
++	}
++	adap = i2c_get_adapter(Q20_CAM_GSBI);
++	if (!adap) {
++		strlcpy(q20_cam_bus_state, "refused: i2c-qup added no adapter 4",
++			sizeof(q20_cam_bus_state));
++		return NULL;
++	}
++	snprintf(q20_cam_bus_state, sizeof(q20_cam_bus_state),
++		 "i2c-4 on GSBI4, %d Hz, GSBI4_CTRL 0x%x (protocol %u, not written)",
++		 Q20_CAM_I2C_HZ, ctrl, prot);
++	return adap;
++}
++
++/* ======================================================================== */
++/* Suspend, reboot, panic                                                   */
++/* ======================================================================== */
++
++static int q20_cam_pm_event(struct notifier_block *nb, unsigned long ev, void *p)
++{
++	switch (ev) {
++	case PM_SUSPEND_PREPARE:
++	case PM_HIBERNATION_PREPARE:
++		mutex_lock(&q20_cam_lock);	/* a running probe powers down first */
++		q20_cam_asleep = true;
++		mutex_unlock(&q20_cam_lock);
++		break;
++	case PM_POST_SUSPEND:
++	case PM_POST_HIBERNATION:
++		mutex_lock(&q20_cam_lock);
++		q20_cam_asleep = false;
++		mutex_unlock(&q20_cam_lock);
++		break;
++	}
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block q20_cam_pm_nb = {
++	.notifier_call = q20_cam_pm_event,
++};
++
++static int q20_cam_reboot_event(struct notifier_block *nb, unsigned long ev, void *p)
++{
++	mutex_lock(&q20_cam_lock);	/* a running probe powers down first */
++	q20_cam_dead = true;
++	mutex_unlock(&q20_cam_lock);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block q20_cam_reboot_nb = {
++	.notifier_call = q20_cam_reboot_event,
++	.priority = INT_MAX,
++};
++
++static int q20_cam_panic_event(struct notifier_block *nb, unsigned long ev, void *p)
++{
++	if (q20_cam_pw.powered) {
++		q20_cam_emergency();
++		pr_emerg("q20: cam: panic during a probe: resets low, MCLK off, TLMM 22 low; the rails are left to the restart\n");
++	}
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block q20_cam_panic_nb = {
++	.notifier_call = q20_cam_panic_event,
++};
++
++/* ======================================================================== */
++/* /proc/q20_cam                                                            */
++/* ======================================================================== */
++
++static void q20_cam_show_snap(struct seq_file *m, const char *when, const struct q20_cam_snap *s)
++{
++	int i;
++
++	for (i = 0; i < Q20_CAM_NPINS; i++)
++		seq_printf(m, "%s: TLMM %2u %-12s cfg 0x%03x (function %u, %s) in %u out %u\n", when,
++			   q20_cam_pins[i].pin, q20_cam_pin_name[i], s->cfg[i],
++			   Q20_CAM_CFG_FUNC(s->cfg[i]), s->cfg[i] & Q20_CAM_CFG_OE ? "output" : "input",
++			   !!(s->io[i] & Q20_CAM_IO_IN), !!(s->io[i] & Q20_CAM_IO_OUT));
++	seq_printf(m, "%s: TLMM 20/21 (GSBI4 SDA/SCL) cfg 0x%03x 0x%03x level %u %u\n", when,
++		   s->bus_cfg[0], s->bus_cfg[1], s->bus_io[0] & 1, s->bus_io[1] & 1);
++	for (i = 0; i < Q20_CAM_NCAMS; i++)
++		seq_printf(m, "%s: %s (%s) CC 0x%08x MD 0x%08x NS 0x%08x halt %u\n", when,
++			   q20_cam_mclk[i].name, q20_cam_name[i], s->cc[i], s->md[i], s->ns[i],
++			   !!(s->dbg_i & BIT(q20_cam_mclk[i].halt)));
++	seq_printf(m, "%s: PLL8 status 0x%08x; RPM version %u, ACK_CTX_0 0x%08x\n", when,
++		   s->pll8, s->rpm_ver, s->ack_ctx);
++	for (i = 0; i < Q20_CAM_NRAILS; i++)
++		seq_printf(m, "%s: %s request 0x%08x 0x%08x ack 0x%08x 0x%08x; PMIC 0x%03x %s0x%02x\n",
++			   when, q20_cam_rail_name[i], s->req[i][0], s->req[i][1], s->ack[i][0],
++			   s->ack[i][1], q20_cam_rails[i].pmic, s->pmic_rc ? "not read " : "", s->pmic[i]);
++}
++
++static void q20_cam_show_table(struct seq_file *m, const char *name,
++			       const struct q20_cam_step *t, int n)
++{
++	const char *arg;
++	int i;
++
++	seq_printf(m, "table %s:", name);
++	for (i = 0; i < n; i++) {
++		switch (t[i].act) {
++		case Q20_CAM_RAIL_ON:
++		case Q20_CAM_RAIL_OFF:
++			arg = q20_cam_rail_name[t[i].arg];
++			break;
++		case Q20_CAM_RESET_LOW:
++		case Q20_CAM_RESET_HIGH:
++		case Q20_CAM_MCLK_ON:
++			arg = q20_cam_name[t[i].arg];
++			break;
++		default:
++			arg = NULL;
++		}
++		seq_printf(m, " %s%s%s, %u us;", q20_cam_act_name[t[i].act], arg ? " " : "",
++			   arg ? arg : "", t[i].delay_us);
++	}
++	seq_puts(m, "\n");
++}
++
++static int q20_cam_proc_show(struct seq_file *m, void *v)
++{
++	mutex_lock(&q20_cam_lock);
++	seq_printf(m, "state: %s\n", q20_cam_state);
++	seq_printf(m, "bus: %s\n", q20_cam_bus_state);
++	seq_printf(m, "bus as found: %s\n", q20_cam_bus_found[0] ? q20_cam_bus_found : "-");
++	seq_printf(m, "judged at the last read: %s\n", q20_cam_judged);
++	seq_printf(m, "flags: rpm_dead %d rpm_no_on %d rail_left %d dead %d asleep %d\n",
++		   q20_cam_rpm_dead, q20_cam_rpm_no_on, q20_cam_rail_left, q20_cam_dead,
++		   q20_cam_asleep);
++	if (q20_cam_last.cam < 0) {
++		seq_puts(m, "last probe: none (echo probe rear|front > /proc/q20_cam)\n");
++	} else {
++		seq_printf(m, "last probe: %s, %lld ms after boot: %s (rc %d), powered %lld us\n",
++			   q20_cam_name[q20_cam_last.cam],
++			   ktime_to_ms(q20_cam_last.when), q20_cam_last.verdict,
++			   q20_cam_last.rc, q20_cam_last.powered_us);
++		seq_puts(m, q20_cam_last.steps);
++	}
++	q20_cam_show_snap(m, "boot", &q20_cam_boot);
++	q20_cam_show_snap(m, "read", &q20_cam_now);
++	q20_cam_show_table(m, "up rear", q20_cam_up_rear, ARRAY_SIZE(q20_cam_up_rear));
++	q20_cam_show_table(m, "up front", q20_cam_up_front, ARRAY_SIZE(q20_cam_up_front));
++	q20_cam_show_table(m, "down rear", q20_cam_down_rear, ARRAY_SIZE(q20_cam_down_rear));
++	q20_cam_show_table(m, "down front", q20_cam_down_front, ARRAY_SIZE(q20_cam_down_front));
++	seq_printf(m, "limits: %d ms powered (no step after), backstop timer %d ms, %d ms between probes, RPM answer %d ms, PMIC enable %d ms\n",
++		   Q20_CAM_POWER_MS, Q20_CAM_BACKSTOP_MS, Q20_CAM_GAP_MS,
++		   Q20_CAM_RPM_WAIT_US / 1000, Q20_CAM_PMIC_WAIT_MS);
++	seq_printf(m, "counters: probes %lu refused %lu steps %lu rpm_requests %lu rpm_failed %lu reads %lu read_errors %lu refused_writes %lu backstops %lu log_dropped %lu\n",
++		   q20_cam_st.probes, q20_cam_st.refused, q20_cam_st.steps,
++		   q20_cam_st.rpm_requests, q20_cam_st.rpm_failed, q20_cam_st.reads,
++		   q20_cam_st.read_errors, q20_cam_st.refused_writes, q20_cam_st.backstops,
++		   q20_cam_st.log_dropped);
++	mutex_unlock(&q20_cam_lock);
++	return 0;
++}
++
++static int q20_cam_proc_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, q20_cam_proc_show, NULL);
++}
++
++static ssize_t q20_cam_proc_write(struct file *file, const char __user *ubuf,
++				  size_t count, loff_t *ppos)
++{
++	char buf[24], *cmd;
++	size_t n = min(count, sizeof(buf) - 1);
++	int rc = 0;
++
++	if (copy_from_user(buf, ubuf, n))
++		return -EFAULT;
++	buf[n] = 0;
++	cmd = strim(buf);
++	mutex_lock(&q20_cam_lock);
++	if (!strcmp(cmd, "probe rear")) {
++		rc = q20_cam_probe(Q20_CAM_REAR);
++	} else if (!strcmp(cmd, "probe front")) {
++		rc = q20_cam_probe(Q20_CAM_FRONT);
++	} else if (!strcmp(cmd, "read")) {
++		q20_cam_snapshot(&q20_cam_now);
++		q20_cam_judge(&q20_cam_now);
++	} else {
++		rc = -EINVAL;
++	}
++	mutex_unlock(&q20_cam_lock);
++	/* A probe that ran writes its verdict to /proc; the write itself succeeds. */
++	return rc == -EINVAL || rc == -EBUSY ? rc : count;
++}
++
++static const struct file_operations q20_cam_proc_fops = {
++	.owner = THIS_MODULE,
++	.open = q20_cam_proc_open,
++	.read = seq_read,
++	.write = q20_cam_proc_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++/* ======================================================================== */
++/* Start                                                                    */
++/* ======================================================================== */
++
++/* late_initcall: after i2c-qup and the SSBI bus of board-q20-tft.c.  Nothing is powered. */
++static int __init q20_cam_init(void)
++{
++	int i;
++
++	if (!machine_is_bb_classic())
++		return 0;
++	if (!q20_cam_enabled) {
++		pr_info("q20: cam: off (q20_cam=on for the camera power and ID probe)\n");
++		return 0;
++	}
++	hrtimer_init(&q20_cam_backstop, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++	q20_cam_backstop.function = q20_cam_backstop_fn;
++	q20_cam_snapshot(&q20_cam_boot);
++	q20_cam_now = q20_cam_boot;
++	q20_cam_judge(&q20_cam_boot);
++	for (i = 0; i < Q20_CAM_NPINS; i++)
++		pr_info("q20: cam: TLMM %u (%s) cfg 0x%x in/out 0x%x\n", q20_cam_pins[i].pin,
++			q20_cam_pin_name[i], q20_cam_boot.cfg[i], q20_cam_boot.io[i]);
++	for (i = 0; i < Q20_CAM_NCAMS; i++)
++		pr_info("q20: cam: %s CC 0x%x MD 0x%x NS 0x%x\n", q20_cam_mclk[i].name,
++			q20_cam_boot.cc[i], q20_cam_boot.md[i], q20_cam_boot.ns[i]);
++	for (i = 0; i < Q20_CAM_NRAILS; i++)
++		pr_info("q20: cam: %s RPM request 0x%08x 0x%08x ack 0x%08x 0x%08x, PMIC 0x%03x = %s0x%02x\n",
++			q20_cam_rail_name[i], q20_cam_boot.req[i][0], q20_cam_boot.req[i][1],
++			q20_cam_boot.ack[i][0], q20_cam_boot.ack[i][1], q20_cam_rails[i].pmic,
++			q20_cam_boot.pmic_rc ? "not read " : "", q20_cam_boot.pmic[i]);
++	pr_info("q20: cam: found %s\n", q20_cam_judged);
++
++	q20_cam_adap = q20_cam_bus_up();
++	pr_info("q20: cam: bus: %s\n", q20_cam_bus_state);
++	if (q20_cam_adap) {
++		for (i = 0; i < ARRAY_SIZE(q20_cam_addrs); i++)
++			if (!i2c_new_dummy(q20_cam_adap, q20_cam_addrs[i]))
++				pr_warn("q20: cam: 0x%02x on i2c-4 is busy\n", q20_cam_addrs[i]);
++		register_pm_notifier(&q20_cam_pm_nb);
++		register_reboot_notifier(&q20_cam_reboot_nb);
++		atomic_notifier_chain_register(&panic_notifier_list, &q20_cam_panic_nb);
++		q20_cam_ready = true;
++		snprintf(q20_cam_state, sizeof(q20_cam_state),
++			 "prepared, nothing powered (echo probe rear|front > /proc/q20_cam)");
++	} else {
++		snprintf(q20_cam_state, sizeof(q20_cam_state), "no probe: no GSBI4 bus");
++	}
++	if (!proc_create("q20_cam", S_IRUSR | S_IWUSR, NULL, &q20_cam_proc_fops))
++		pr_err("q20: cam: no /proc/q20_cam\n");
++	pr_info("q20: cam: %s\n", q20_cam_state);
++	return 0;
++}
++late_initcall(q20_cam_init);

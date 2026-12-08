@@ -30,7 +30,9 @@ It checks three things.
      drivers below it stay forbidden.
   C. Are the test aids of q20_android_test_defconfig off: the built-in initramfs (its /init opens a
      root shell on the USB serial port), /dev/mem, the input event log, user.* attributes on tmpfs, the
-     codec probe over SLIMbus; and
+     codec probe over SLIMbus, WFI after the SPM check (q20_idle=), the torch on GSBI8 (q20_torch=), the
+     camera power and ID probe (q20_cam=), the Krait clock switch (q20_cpufreq=), slower polls while
+     blanked (q20_screenoff=); and
      is the kernel log restricted. With --test these items are only listed, as the differences the
      test configuration has on purpose.
 
@@ -269,6 +271,22 @@ TEST_AIDS = [
                                  'apr_audio_svc and the APCS IPC bit 15, the codec OSR clock branch, the codec through the sound card; '
                                  'the speaker amplifier only through its own switch, which refuses until its pin is given'),
     ('SND_SOC_Q20_CLASSIC', 'n', 'y', 'the speaker card of CONFIG_Q20_AUDIO_PLAY'),
+    ('Q20_IDLE', 'n', 'y', 'WFI in the idle loop after the SPM check (q20_idle=, board-q20-idle.c, patch 0092): survey reads SAW2 of both cores and '
+                           'the L2 and TLMM GPIO 104; wfi lowers the hlt counter only when the SPMs are off or in clock gating. Not run on a phone yet'),
+    ('Q20_TORCH', 'n', 'y', 'the torch (q20_torch=, board-q20-torch.c, patches 0097-0099): with q20_torch=on, LED class device "torch" for the '
+                            'MAX77387 at 0x4A on GSBI8, written with BB10\'s values only (101.6 mA) plus its one-shot torch timer (0x0E = 0x7C, 22.5 s, '
+                            're-triggered every 10 s after STATUS2 DONE while lit); LVS4 read over SSBI. The re-trigger of patch 0099 is not run on a phone yet'),
+    ('Q20_GSBI8_I2C', 'n', 'y', 'the GSBI8 I2C bus (board-q20-gsbi8.c, patch 0096), selected by Q20_TORCH: registered only for the torch, after its '
+                                'pins, clock and GSBI8_CTRL were found as BB10 left them. The NFC controller on that bus gets no driver'),
+    ('Q20_CAMERA_PROBE', 'n', 'y', 'the camera power and sensor ID probe (q20_cam=, board-q20-camera.c, patch 0100): with q20_cam=on, GSBI4 as I2C '
+                                   'adapter 4 and /proc/q20_cam; "echo probe rear|front" powers one camera as BB10 does (TLMM 22, 25, 1, 4, 5, '
+                                   'CAMCLK0/1, RPM requests for L16 and L12 with BB10\'s words), reads the sensor ID and powers down. Not run on a phone yet'),
+    ('Q20_CPUFREQ_MUX', 'n', 'y', 'the Krait clock switch (q20_cpufreq=, board-q20-cpufreq.c, patch 0102): with q20_cpufreq=on, "echo 384|756|1512" '
+                                  'to /proc/q20_cpufreq moves every core between PLL8, HFPLL/2 and the HFPLL with its L2CPMR mux fields alone '
+                                  '(no voltage, PLL, RPM or SPM write). Not run on a phone yet'),
+    ('Q20_SCREENOFF', 'n', 'y', 'slower polls while the backlight is at 0 (q20_screenoff=, board-q20-screenoff.c, patch 0103): keypad 40 ms with '
+                                'the matrix every 200 ms, no display refresh frame, holster 500 ms, USB watch and TSENS 10 s, gauge 60 s; '
+                                'the watchdog pets unchanged. Not run on a phone yet'),
     ('BCMDHD_FW_PATH', '"/mnt/vendor/q20-firmware/bcmdhd_sta.bin"', '"/vendor/etc/wifi/bcmdhd_sta.bin"',
      'default Wi-Fi firmware path, the same as WIFI_DRIVER_FW_PATH_STA in the device tree: the tmpfs that '
      '"q20-boot.sh firmware-import" fills with the checked files from the card. The test configuration keeps the '

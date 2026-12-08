@@ -9,8 +9,9 @@
 F=$1; DST=$2
 [ -f "$F" ] && [ -n "$DST" ] || { sed -n '5,7p' "$SELF"; exit 2; }
 send() {
-	while [ -e "$HOST/cmd.txt" ]; do nap 0.15; done
-	printf '%s\n' "$1" > "$HOST/cmd.txt"; nap 0.9
+	serial_send "$1" 120 && return 0
+	echo "serial-push: the watcher did not take a line within 120 s: it is not running, or it is waiting for the port (see $HOST/watch.out)" >&2
+	exit 1
 }
 B64=$(base64 < "$F" | tr -d '\n')
 send "rm -f $DST.b64 $DST"

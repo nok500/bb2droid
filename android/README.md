@@ -39,6 +39,8 @@ Every image is built as one of two flavours. The definition is
 | Lock screen | stock (shown) | off by default (`overlay-dev/`) |
 | Setup wizard, screen timeout | stock (wizard shown, timeout left alone) | wizard skipped, screen kept on while powered; `androidboot.q20.suw` and `.stayon` change both |
 | Hardware test app (`/vendor/app/Q20HwTest`, built from `tools/hwtest-app`) | included | included |
+| Primary audio HAL (`Q20_AUDIO_HAL`) | stub `audio.primary.default`, no sound, fixed (the release kernel has no sound card) | CAF `audio.primary.msm8960` by default, for the test kernel's sound card: speaker and handset microphone (mono), 48 kHz (`devices/classic/android/device/audio/`); the release assembly wants `q20_audio=play` and `q20_audio_amp=` on the command line |
+| Camera HAL (`Q20_CAMERA_HAL`) | none, fixed (the release kernel has no torch) | `camera.q20` by default: the torch only, for the flashlight tile of Quick Settings, with the test kernel's `q20_torch=on` (`devices/classic/android/device/camera/`); no image capture |
 | BB10's Wi-Fi and Bluetooth files, and the GPU microcode `a225p5_pm4.fw` of the driver files, in the vendor image (`Q20_FIRMWARE_IN_IMAGE=true`) | refused: the installer copies them from the phone to the card | allowed, for bring-up without the installer |
 | Release assembly | needs the build record, a release kernel configuration and a command line without the debug switches | no extra rules |
 

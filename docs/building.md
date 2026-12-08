@@ -310,6 +310,8 @@ BB2DROID_ANDROID_DETACH=1 android/build/run.sh \
 | Switch | Default | Effect |
 |---|---|---|
 | `Q20_WITH_BLUETOOTH` | on | The Bluetooth HAL, libbt and the address script. The radio is off after a fresh installation (`def_bluetooth_on=false`); the user turns it on. `Q20_WITH_BLUETOOTH=false` leaves Bluetooth out and removes the feature (`configs/q20-no-bluetooth.xml`). An image with the HAL needs `q20_bt=on` on the command line; both boot configurations have it and the release assembly checks it |
+| `Q20_AUDIO_HAL` | `caf` for `dev`, `stub` for `standard` | `caf`: the CAF audio HAL for the test kernel's sound card, speaker and handset microphone (`devices/classic/android/device/audio/`); `stub`: AOSP's HAL, no sound. The `standard` flavour fixes it to `stub` (the release kernel has no sound card): the build stops on `caf`, and `tools/release/assemble.py` refuses a record that has it. An image with the CAF HAL needs `q20_audio=play` and `q20_audio_amp=` on the command line (`development.json` has them); the release assembly checks it |
+| `Q20_CAMERA_HAL` | `torch` for `dev`, `none` for `standard` | `torch`: a camera HAL module for the torch only (`devices/classic/android/device/camera/`), so that the flashlight tile of Quick Settings switches the test kernel's torch (`q20_torch=on`, which `development.json` has); one back camera with a flash unit that cannot be opened, the feature `android.hardware.camera.flash` alone, the AOSP camera provider 2.4. Without the kernel's torch node it offers no camera. `none`: no camera HAL. The `standard` flavour fixes it to `none` (the release kernel has no torch) |
 | `Q20_FIRMWARE_IN_IMAGE=true` | off | Puts the staged Wi-Fi and Bluetooth files into the vendor image (bring-up without the installer). `install-device-tree.sh` removes a staged copy from the source tree unless it is run with the same switch. `dev` only: the `standard` flavour fixes it to `false`, the build stops on it and `tools/release/assemble.py` refuses a record that has it or lists one of the four files |
 | `Q20_WITH_GMS=true` | off | Adds Google apps, if you staged a package ([`android/gapps/README.md`](../android/gapps/README.md)) |
 
@@ -402,6 +404,8 @@ python3 kernel/msm8960/check-android-config.py --test q20_android_test_defconfig
 # script, install-device-tree.sh, hardware test app manifest (no container, no sources)
 android/hosttest/run.sh
 devices/classic/android/device/sensors/hosttest/run.sh  # Linux and a C compiler; elsewhere Docker
+sh devices/classic/android/device/audio/hosttest/run.sh # audio HAL mixer settings against the card's controls
+sh devices/classic/android/device/camera/hosttest/run.sh # torch-only camera HAL; Linux and a C compiler, elsewhere Docker
 
 # Bundle, release folder, installer, tools
 python3 bb10/loader/pack-bundle.py selftest
@@ -433,8 +437,15 @@ flavours (init scripts, `device.mk`, overlays), runs `q20-boot.sh firmware-impor
 `q20-bt-addr.sh` under every POSIX shell it finds, and runs `install-device-tree.sh` against a
 fake source tree. `devices/classic/android/device/sensors/hosttest/run.sh` tests the sensors HAL
 against a fake sysfs and event FIFOs (it needs Linux and a C compiler; elsewhere it runs itself
-in the `bb2droid-kernel-build` image). The other HALs and services of the device tree have no
-host test. Of the autostart
+in the `bb2droid-kernel-build` image). `devices/classic/android/device/audio/hosttest/run.sh`
+checks the configuration of the CAF audio HAL (`audio/`): every control name, enumerated item
+and integer of `mixer_paths.xml` against the sound card's control list, the gain caps, that
+only the primary output and the primary input may open the card, that no path leads from a
+microphone to an output, and the policy module (speaker and built-in microphone); it does not
+run the HAL. `devices/classic/android/device/camera/hosttest/run.sh` checks the torch-only
+camera HAL (`camera/`): its static configuration in Python, and its torch logic in C against a
+fake kernel (Linux and a C compiler; elsewhere the `bb2droid-kernel-build` image); it does not
+run the camera service. The other HALs and services of the device tree have no host test. Of the autostart
 hook, only the boot-loop failsafe has a host test; its forwarding and the invocation do something
 only inside the stock process on the phone.
 

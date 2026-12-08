@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright The bb2droid Authors
+#
+# BlackBerry Classic (Q20): performance properties. They go to /product/etc/build.prop through
+# one line in BoardConfig.mk ("Properties"):
+#   TARGET_PRODUCT_PROP += $(DEVICE_PATH)/perf/product.prop
+# Without that line this file has no effect.
+#
+# Why the product properties and not system.prop or vendor.prop:
+#   - init reads /system/build.prop, then /vendor/build.prop, then /product/etc/build.prop, and a
+#     later file wins key by key (system/core/init/property_service.cpp PropertyLoadBootDefaults;
+#     init logs "Overriding previous property"). So a value here replaces one that AOSP writes into
+#     /system/build.prop. The same key with another value in system.prop would stop the build
+#     instead (build/make/tools/post_process_props.py, "found duplicate sysprop assignments").
+#   - init checks the lines of /vendor files against the vendor_init SELinux domain, which may not
+#     set persist.device_config.*; the lines of /product are set in init's own domain, so they keep
+#     working when SELinux is enforcing.
+#   - The product folder is part of the system image (no product partition on the card), so a new
+#     value means writing system again. Every value below can be tried at run time first, in the
+#     root shell of the development configuration; each entry says how.
+#
+# Each entry says what it changes and what a measurement with tools/perf should show.
+# perf/hosttest/test_perf_props.py checks this file: syntax, a comment for every entry, no key that
+# the rest of the device tree sets, the keys it knows and their ranges.
+# Deliberately absent (the host test refuses them): ro.config.low_ram (Play hides apps from a
+# low-RAM device and apps cut features: wrong for the messengers this phone is for), ro.lmk.*
+# (lmkd runs in in-kernel mode here and ignores them; vendor.prop), ro.hwui.* cache sizes (no
+# reader in the 12L HWUI).
+
+# --- App start: a small pool of pre-forked app processes (USAP) -------------------------------------
+# zygote keeps processes forked ahead of time, and the start of an app that has no process yet (a
+# latency-sensitive start) takes one of them instead of waiting for a fork
+# (frameworks/base ZygoteProcess.java shouldAttemptUsapLaunch, ZygoteServer.java). 12L leaves the
+# pool off (USAP_POOL_ENABLED_DEFAULT "false"). Expected: every cold app launch shorter by the fork
+# of zygote, some tens of ms on this CPU (tools/perf launch, cold; to be measured).
+# Size: the 12L default is up to 10 waiting processes, refilled when half are used. Each costs some
+# memory, so here the pool is 2, refilled one at a time 3 s after one was taken (default
+# usap_pool_refill_delay_ms). min must stay below max, or zygote goes back to 10 and 1 ("The max
+# size of the USAP pool must be greater than the minimum size"); the host test checks it.
+# At run time: setprop persist.device_config.runtime_native.usap_pool_enabled true (false to undo);
+# zygote reads the values when it starts a process, the switch at most once a minute.
+# After four boots in a row that never reach boot_completed, flags_health_check empties every
+# persist.device_config.* property (system/server_configurable_flags), and the empty value is kept:
+# the pool then stays off until the line above is run again.
+persist.device_config.runtime_native.usap_pool_enabled=true
+persist.device_config.runtime_native.usap_pool_size_max=2
+persist.device_config.runtime_native.usap_pool_size_min=1
+persist.device_config.runtime_native.usap_refill_threshold=1
+
+# --- App start from the card: how much compiled code ART reads ahead ---------------------------------
+# When a process opens the .vdex and .odex of an app, ART asks the kernel to read the first N bytes
+# of each file ahead, madvise(MADV_WILLNEED) in 128 KiB steps, on the thread that opens them: for an
+# app, its main thread while the class loader is made (art/runtime/runtime.cc MadviseFileForRange,
+# called from vdex_file.cc and oat_file.cc). 12L sets N to 100 MiB on every device
+# (build/make/target/product/runtime_libart.mk: "For odex and vdex files, we limit madvising to
+# 100MB"), a size made for UFS flash, which reads it in a fraction of a second. This card reads
+# about 15 MB/s. When the files are not in the page cache (the first start after boot, or after
+# memory pressure), 100 MiB is about 7 s of card time per file; the opening thread can wait while
+# the block queue is full, other reads queue behind it, and the page cache fills with code the start
+# never runs.
+# 16 MiB (about 1 s of card time) changes nothing for a file smaller than that and stops the read
+# there for larger ones (Google Play services, the messengers, WebView). The rest is read when it is
+# touched, read_ahead_kb around each fault (128 KiB after boot, init.classic.rc).
+# The .art file (app image) keeps the AOSP value: it is read in full when it is loaded anyway.
+# Expected: cold-cache launches of large apps shorter by seconds and less page cache pushed out
+# (tools/perf launch with PERF_DROP_CACHES=1, boot, memory); no change with the files in the cache.
+# At run time: setprop both keys, then restart the framework (stop; start): zygote passes them to
+# ART when it starts (AndroidRuntime.cpp, -XMadviseWillNeedVdexFileSize, -XMadviseWillNeedOdexFileSize).
+# Smaller values, down to 0 (no read-ahead request), are the next steps of the measurement.
+dalvik.vm.madvise.vdexfile.size=16777216
+dalvik.vm.madvise.odexfile.size=16777216

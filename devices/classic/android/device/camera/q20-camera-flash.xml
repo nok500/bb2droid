@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-License-Identifier: Apache-2.0
+  Copyright The bb2droid Authors
+
+  BlackBerry Classic (Q20): the flash feature alone, for the torch-only camera HAL (Q20_CAMERA_HAL=torch).
+  Installed as /vendor/etc/permissions/q20-camera-flash.xml. The flashlight tile of Quick Settings is offered only
+  when android.hardware.camera.flash is declared (SystemUI FlashlightControllerImpl.hasFlashlight()).
+  The stock file frameworks/native/data/etc/android.hardware.camera.flash-autofocus.xml would also declare
+  android.hardware.camera, android.hardware.camera.any and android.hardware.camera.autofocus: apps (and the
+  Play Store's filters) would take the phone for one that takes pictures. It takes none yet, so only the flash
+  is declared.
+-->
+<permissions>
+    <feature name="android.hardware.camera.flash" />
+</permissions>

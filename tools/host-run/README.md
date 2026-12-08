@@ -34,11 +34,60 @@ source `common.sh`, change to the repository root, and take relative paths from 
 |---|---|
 | `common.sh` | Paths, `nap`, `need_ssh`, `wait_ssh`, `filter_log` |
 | `handoff.sh` | BB10 → Linux/Android: fresh trusted copies of the tools, loader self-tests, preserved-memory reservations, boot bundle, upload, wait until the TrustZone watchdog has just been serviced, dry run, panel check, PMIC watchdog off, handoff. Pass the kernel in `KOUT` |
-| `watch.sh` | Serial watcher and keepalive for the Android root shell; waits for the port, so it also catches handoffs started from the boot chooser app |
-| `serial-cmd.sh` | Run a script or one command on the Android root shell and print its output (sent as base64 in 900-character lines; longer lines broke the phone's shell) |
+| `watch.sh` | Serial watcher for the Android root shell, with a keepalive (`:` after 20 s without a send); waits for the port, so it also catches handoffs started from the boot chooser app, and reopens the port when the phone stops answering (below) |
+| `serial-cmd.sh` | Run a script or one command on the Android root shell and print its output (sent as base64 in 900-character lines; longer lines broke the phone's shell). Exits with 1 and says why when no answer comes within the timeout |
 | `serial-push.sh` | Copy a file to the phone over the serial shell (about 1 KB/s, md5 checked) |
 | `ramconsole.sh` | After Linux has stopped and BB10 is back, read and decode the Linux RAM console from preserved memory |
 | `filter-log.sh` | Apply the log filter to a file or to standard input |
+
+## A stalled port
+
+On a Mac the USB serial port can stop delivering what the phone sends while it stays open and
+reports no error. This was seen twice: the watcher logged the commands it sent (`>>>` lines) but
+no echo came back for minutes, Android itself was fine, and a fresh open of the port brought
+everything back at once. The capture after the fresh open showed that nothing had been lost on
+the phone: the echo of the first unanswered line came first, and every line sent into the stalled
+port, keepalives included, was then run in order. So the phone-to-Mac direction had stopped and
+the Mac-to-phone direction had not. The watcher only ever reopened the port after an error, and
+there was none.
+
+The watcher (`tools/serial/usb-long-watch.py`) now checks for this. The phone's shell echoes every
+line, so when something was sent (a command, the status command or the keepalive) and nothing at
+all has been read for 30 seconds, it logs a line `STALL: nothing read for …`, closes the port,
+waits until a `/dev/cu.usbmodem*` node exists, opens it again and goes on. Set
+`BB2DROID_SERIAL_STALL` before `watch.sh` to change the 30 seconds (0 switches the check off).
+While the phone stays silent, each further reopen waits twice as long as the one before, up to
+10 minutes; any input resets that.
+
+Nothing is sent twice. A line sent into a stalled port has reached the phone and runs after the
+reopen, so sending it again would run it twice (and an `echo -n … >>` line of an upload would
+corrupt the file). A line still waiting in `cmd.txt` is sent after the reopen. The first line after
+every open starts with ^U, which makes the phone's shell drop a line that a closed port left half
+sent.
+
+`serial-cmd.sh` gives up after its timeout (default 120 s), but when the watcher reopens the port
+while it waits, the timeout starts again once, since the answer normally arrives right after the
+reopen. Without an answer it exits with 1 and says which case it is:
+
+- `the watcher reconnected`: the port was reopened, still nothing came. The command may have run,
+  in part or in full; check (for example `serial-cmd.sh -c 'echo ALIVE'`) before running it again.
+- the watcher closed a stalled port and has not opened it again yet: no device node, or the port
+  is busy.
+- `the watcher did not reconnect, and the phone was answering`: the command is probably still
+  running; its output will show in `watch.out`.
+- `the watcher did not reconnect, and nothing came from the phone`: the stall check has not fired
+  (yet), or the watcher is not running.
+- the watcher has ended.
+
+`serial-cmd.sh` and `serial-push.sh` also stop with a message, instead of waiting forever, when
+the watcher does not take a line from `cmd.txt` within the timeout. They put each line there in
+one step, so the watcher never reads a line half written.
+
+Other reasons for a reopen, each with its own log line: the device node disappeared (`PORT GONE`),
+another device now has its name (`PORT REPLACED`), or it reports end of file (`PORT HANGUP`). The
+watcher opens the port for exclusive use, so a second watcher started by mistake gets "Resource
+busy" instead of taking part of the phone's output. `tools/serial/hosttest/test_watch.py` tests
+all of this against a fake phone on a pseudo-terminal (`tools/ci/run.sh host-tests` runs it).
 
 ## Captured logs are filtered
 

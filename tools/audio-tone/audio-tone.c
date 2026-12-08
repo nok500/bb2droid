@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright The bb2droid Authors
 //
-// audio-tone: plays a short, quiet sine tone on an ALSA PCM device and lists, reads and sets
-// ALSA controls, for shells that have no aplay, tinyplay or tinymix.
+// audio-tone: plays a short, quiet sine tone on an ALSA PCM device, records from one and prints
+// the levels of what it captured, and lists, reads and sets ALSA controls, for shells that have
+// no aplay, tinyplay or tinymix.
 //
 // The phone build is freestanding 32-bit ARM Linux code: no C library, its own _start, raw
 // EABI system calls and the raw ALSA ioctls of the Linux 3.4 user interface
@@ -16,15 +17,19 @@
 // Commands (one item per output line, "AUDIOTONE ...", last line "AUDIOTONE RESULT rc=<n> <word>"):
 //   play [-c card] [-d device] [-f hz] [-a dbfs] [-t ms] [-r rate] [-n channels]
 //   gen  [-f hz] [-a dbfs] [-t ms] [-r rate] [-n channels]   raw S16_LE samples on stdout
+//   record [-c card] [-d device] [-r rate] [-n channels] [-t ms] [-o file.wav]
 //   info [-c card] [-d device]
 //   ctl list [-c card] | ctl get [-c card] <name|#numid> | ctl set [-c card] <name|#numid> <v>[,<v>...]
-// The program refuses tones louder than -6 dBFS, longer than 3 s, or outside 20..8000 Hz.
+// The program refuses tones louder than -6 dBFS, longer than 3 s, or outside 20..8000 Hz,
+// recordings longer than 10 s, and output files under /dev, /proc or /sys or that are not
+// regular files.
 
 #ifdef AUDIO_TONE_HOST
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -33,6 +38,7 @@ typedef __UINT8_TYPE__ u8;
 typedef __UINT16_TYPE__ u16;
 typedef __UINT32_TYPE__ u32;
 typedef __UINT64_TYPE__ u64;
+typedef __INT16_TYPE__ i16;
 typedef __INT32_TYPE__ i32;
 typedef __INT64_TYPE__ i64;
 typedef __SIZE_TYPE__ usize;
@@ -56,6 +62,10 @@ typedef __SIZE_TYPE__ usize;
 #define DEVICE_MAX 63
 #define FADE_MS 5
 #define SLACK_MS 2000 // added to every wait for the driver
+#define REC_MS_MAX 10000
+#define REC_MS_DEFAULT 2000
+#define REC_CH_DEFAULT 1
+#define REC_WAIT_MS 5         // sleep when the driver has no period ready
 
 #ifndef AUDIO_TONE_SND_DIR
 #define AUDIO_TONE_SND_DIR "/dev/snd"
@@ -68,6 +78,7 @@ typedef __SIZE_TYPE__ usize;
 #define OPEN_RO (O_RDONLY | O_CLOEXEC)
 #define OPEN_RW (O_RDWR | O_CLOEXEC)
 #define OPEN_PCM (O_RDWR | O_NONBLOCK | O_CLOEXEC)
+#define OPEN_WAV (O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC)
 #ifndef EBADFD
 #define EBADFD 10077
 #endif
@@ -79,6 +90,7 @@ typedef __SIZE_TYPE__ usize;
 #define OPEN_RO 0x80000             // O_RDONLY | O_CLOEXEC
 #define OPEN_RW 0x80002             // O_RDWR | O_CLOEXEC
 #define OPEN_PCM (0x80002 | 0x800)  // O_RDWR | O_CLOEXEC | O_NONBLOCK
+#define OPEN_WAV 0x80241            // O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC
 #define EPERM 1
 #define ENOENT 2
 #define EINTR 4
@@ -91,8 +103,12 @@ typedef __SIZE_TYPE__ usize;
 #define EFAULT 14
 #define EBUSY 16
 #define ENODEV 19
+#define ENOTDIR 20
+#define EISDIR 21
 #define EINVAL 22
 #define ENOTTY 25
+#define ENOSPC 28
+#define EROFS 30
 #define EPIPE 32
 #define ENOSYS 38
 #define EBADFD 77
@@ -166,6 +182,25 @@ static void sleep_ms(u32 ms)
     nanosleep(&ts, 0);
 }
 
+// The output file of record. Never sent to the simulated card: the real file system.
+static long sys_create(const char *path)
+{
+    int fd = open(path, OPEN_WAV, 0644);
+    return fd < 0 ? -errno : fd;
+}
+
+static long sys_close_file(long fd) { return close((int)fd) < 0 ? -errno : 0; }
+static long sys_rewind(long fd) { return lseek((int)fd, 0, SEEK_SET) < 0 ? -errno : 0; }
+
+// 1 for a regular file, 0 for anything else, or a negative errno; by path, or by fd when path is 0.
+static long sys_is_regular(const char *path, long fd)
+{
+    struct stat s;
+    if ((path ? stat(path, &s) : fstat((int)fd, &s)) < 0)
+        return -errno;
+    return S_ISREG(s.st_mode) ? 1 : 0;
+}
+
 #else // ARM
 
 struct k_timespec_sc {
@@ -192,18 +227,59 @@ static long sc(long n, long a, long b, long c)
 #define NR_WRITE 4
 #define NR_OPEN 5
 #define NR_CLOSE 6
+#define NR_LSEEK 19
 #define NR_IOCTL 54
 #define NR_NANOSLEEP 162
 #define NR_POLL 168
+#define NR_STAT64 195
+#define NR_FSTAT64 197
 #define NR_EXIT_GROUP 248
 #define NR_CLOCK_GETTIME 263
 #define CLOCK_MONOTONIC 1
 #define POLLOUT 4
+#define S_IFMT 0170000u
+#define S_IFREG 0100000u
+
+// struct stat64 of arch/arm/include/asm/stat.h; only st_mode is read.
+struct k_stat64 {
+    u64 st_dev;
+    u8 pad0[4];
+    u32 st_ino32;
+    u32 st_mode;
+    u32 st_nlink;
+    u32 st_uid;
+    u32 st_gid;
+    u64 st_rdev;
+    u8 pad3[4];
+    i64 st_size;
+    u32 st_blksize;
+    u64 st_blocks;
+    u32 times[6];
+    u64 st_ino;
+};
+_Static_assert(sizeof(struct k_stat64) == 104 && __builtin_offsetof(struct k_stat64, st_mode) == 16, "stat64");
 
 static long sys_open(const char *path, int flags) { return sc(NR_OPEN, (long)path, flags, 0); }
 static long sys_close(long fd) { return sc(NR_CLOSE, fd, 0, 0); }
 static long sys_ioctl(long fd, u32 request, void *arg) { return sc(NR_IOCTL, fd, (long)request, (long)arg); }
 static long sys_write(long fd, const void *buf, u32 n) { return sc(NR_WRITE, fd, (long)buf, (long)n); }
+static long sys_create(const char *path) { return sc(NR_OPEN, (long)path, OPEN_WAV, 0644); }
+static long sys_close_file(long fd) { return sys_close(fd); }
+static long sys_rewind(long fd)
+{
+    long r = sc(NR_LSEEK, fd, 0, 0); // SEEK_SET
+    return r < 0 ? r : 0;
+}
+
+// 1 for a regular file, 0 for anything else, or a negative errno; by path, or by fd when path is 0.
+static long sys_is_regular(const char *path, long fd)
+{
+    struct k_stat64 s;
+    long r = path ? sc(NR_STAT64, (long)path, (long)&s, 0) : sc(NR_FSTAT64, fd, (long)&s, 0);
+    if (r < 0)
+        return r;
+    return (s.st_mode & S_IFMT) == S_IFREG ? 1 : 0;
+}
 
 static long sys_poll_out(long fd, u32 ms)
 {
@@ -231,7 +307,8 @@ __attribute__((noreturn)) static void sys_exit(int code)
 }
 
 // Run-time helpers the compiler calls: memory copies of structures and 32-bit division
-// (ARMv7-A has no divide instruction to rely on). No 64-bit division is used anywhere.
+// (ARMv7-A has no divide instruction to rely on). No 64-bit division operator is used anywhere:
+// u64_divmod below divides by shifting and subtracting.
 void *memset(void *dst, int c, usize n);
 void *memcpy(void *dst, const void *src, usize n);
 u32 __aeabi_uidiv(u32 n, u32 d);
@@ -476,9 +553,11 @@ struct k_elem_value {
 #define PCM_IOCTL_SW_PARAMS IOWR_('A', 0x13, struct k_sw_params)
 #define PCM_IOCTL_STATUS IOR_('A', 0x20, struct k_pcm_status)
 #define PCM_IOCTL_PREPARE IO_('A', 0x40)
+#define PCM_IOCTL_START IO_('A', 0x42)
 #define PCM_IOCTL_DROP IO_('A', 0x43)
 #define PCM_IOCTL_DRAIN IO_('A', 0x44)
 #define PCM_IOCTL_WRITEI_FRAMES IOW_('A', 0x50, struct k_xferi)
+#define PCM_IOCTL_READI_FRAMES IOR_('A', 0x51, struct k_xferi)
 #define CTL_IOCTL_PVERSION IOR_('U', 0x00, int)
 #define CTL_IOCTL_CARD_INFO IOR_('U', 0x01, struct k_ctl_card_info)
 #define CTL_IOCTL_ELEM_LIST IOWR_('U', 0x10, struct k_elem_list)
@@ -511,9 +590,11 @@ _Static_assert(PCM_IOCTL_HW_PARAMS == 0xc25c4111u, "SNDRV_PCM_IOCTL_HW_PARAMS");
 _Static_assert(PCM_IOCTL_SW_PARAMS == 0xc0684113u, "SNDRV_PCM_IOCTL_SW_PARAMS");
 _Static_assert(PCM_IOCTL_STATUS == 0x806c4120u, "SNDRV_PCM_IOCTL_STATUS");
 _Static_assert(PCM_IOCTL_PREPARE == 0x4140u, "SNDRV_PCM_IOCTL_PREPARE");
+_Static_assert(PCM_IOCTL_START == 0x4142u, "SNDRV_PCM_IOCTL_START");
 _Static_assert(PCM_IOCTL_DROP == 0x4143u, "SNDRV_PCM_IOCTL_DROP");
 _Static_assert(PCM_IOCTL_DRAIN == 0x4144u, "SNDRV_PCM_IOCTL_DRAIN");
 _Static_assert(PCM_IOCTL_WRITEI_FRAMES == 0x400c4150u, "SNDRV_PCM_IOCTL_WRITEI_FRAMES");
+_Static_assert(PCM_IOCTL_READI_FRAMES == 0x800c4151u, "SNDRV_PCM_IOCTL_READI_FRAMES");
 _Static_assert(CTL_IOCTL_PVERSION == 0x80045500u, "SNDRV_CTL_IOCTL_PVERSION");
 _Static_assert(CTL_IOCTL_CARD_INFO == 0x81785501u, "SNDRV_CTL_IOCTL_CARD_INFO");
 _Static_assert(CTL_IOCTL_ELEM_LIST == 0xc0485510u, "SNDRV_CTL_IOCTL_ELEM_LIST");
@@ -525,6 +606,7 @@ _Static_assert(CTL_IOCTL_PCM_INFO == 0xc1205531u, "SNDRV_CTL_IOCTL_PCM_INFO");
 #endif
 
 #define PCM_STREAM_PLAYBACK 0
+#define PCM_STREAM_CAPTURE 1
 #define PCM_ACCESS_RW_INTERLEAVED 3
 #define PCM_FORMAT_S16_LE 2
 #define PCM_SUBFORMAT_STD 0
@@ -593,9 +675,11 @@ static int field_eq(const u8 *field, usize cap, const char *s)
     return s[i] == 0;
 }
 
-// a % b for 64-bit values without a division helper.
-static u64 u64_mod(u64 a, u64 b)
+// a / b and a % b for 64-bit values without a division helper (shift and subtract).
+static u64 u64_divmod(u64 a, u64 b, u64 *rem)
 {
+    u64 q = 0;
+    *rem = 0;
     if (!b)
         return 0;
     u64 d = b;
@@ -605,11 +689,22 @@ static u64 u64_mod(u64 a, u64 b)
         shift++;
     }
     for (; shift >= 0; shift--) {
-        if (a >= d)
+        q <<= 1;
+        if (a >= d) {
             a -= d;
+            q |= 1u;
+        }
         d >>= 1;
     }
-    return a;
+    *rem = a;
+    return q;
+}
+
+static u64 u64_mod(u64 a, u64 b)
+{
+    u64 r;
+    u64_divmod(a, b, &r);
+    return r;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -752,6 +847,7 @@ static const char *errno_name(long e)
         { EPERM, "EPERM" }, { ENOENT, "ENOENT" }, { EINTR, "EINTR" }, { EIO, "EIO" },
         { ENXIO, "ENXIO" }, { EBADF, "EBADF" }, { EAGAIN, "EAGAIN" }, { ENOMEM, "ENOMEM" },
         { EACCES, "EACCES" }, { EFAULT, "EFAULT" }, { EBUSY, "EBUSY" }, { ENODEV, "ENODEV" },
+        { ENOTDIR, "ENOTDIR" }, { EISDIR, "EISDIR" }, { ENOSPC, "ENOSPC" }, { EROFS, "EROFS" },
         { EINVAL, "EINVAL" }, { ENOTTY, "ENOTTY" }, { EPIPE, "EPIPE" }, { ENOSYS, "ENOSYS" },
         { EBADFD, "EBADFD" }, { ESTRPIPE, "ESTRPIPE" }, { ETIMEDOUT, "ETIMEDOUT" },
     };
@@ -795,7 +891,7 @@ static int result(int rc, const char *word)
 #define RC_USAGE 2
 #define RC_OPEN 3
 #define RC_IOCTL 4
-#define RC_UNDERRUN 5
+#define RC_UNDERRUN 5 // play: underrun; record: overrun
 #define RC_TIMEOUT 6
 #define RC_READBACK 7
 
@@ -804,12 +900,14 @@ static void usage(void)
     static const char *const lines[] = {
         "audio-tone play [-c card] [-d device] [-f hz] [-a dbfs] [-t ms] [-r rate] [-n channels]",
         "audio-tone gen [-f hz] [-a dbfs] [-t ms] [-r rate] [-n channels]   (raw S16_LE on stdout)",
+        "audio-tone record [-c card] [-d device] [-r rate] [-n channels] [-t ms] [-o file.wav]",
         "audio-tone info [-c card] [-d device]",
         "audio-tone ctl list [-c card]",
         "audio-tone ctl get [-c card] <name|#numid>",
         "audio-tone ctl set [-c card] <name|#numid> <value>[,<value>...]",
         "limits hz 20..8000 and below rate/2, dbfs -60..-6, ms 10..3000, rate 8000..48000, channels 1..2",
         "defaults card 0, device 0, hz 1000, dbfs -30, ms 200, rate 48000, channels 2",
+        "record limits ms 10..10000, file not under /dev /proc /sys; defaults ms 2000, channels 1",
     };
     for (u32 i = 0; i < COUNT(lines); i++)
         o_msg("usage", lines[i]);
@@ -837,6 +935,8 @@ static int parse_i64(const char *s, i64 *out)
 
 struct opts {
     i64 card, device, hz, dbfs, ms, rate, channels;
+    const char *out; // -o, record only
+    u32 given;       // OPT_* of the options on the command line
     const char *pos[3];
     int npos;
 };
@@ -848,6 +948,7 @@ struct opts {
 #define OPT_T 0x10u
 #define OPT_R 0x20u
 #define OPT_N 0x40u
+#define OPT_O 0x80u // takes a path, not a number
 
 static i64 *opt_slot(struct opts *o, char letter, u32 allowed)
 {
@@ -856,6 +957,7 @@ static i64 *opt_slot(struct opts *o, char letter, u32 allowed)
         if (letters[i] != letter || !(allowed & (1u << i)))
             continue;
         i64 *slots[] = { &o->card, &o->device, &o->hz, &o->dbfs, &o->ms, &o->rate, &o->channels };
+        o->given |= 1u << i;
         return slots[i];
     }
     return 0;
@@ -872,11 +974,23 @@ static int parse_args(int argc, char **argv, int first, u32 allowed, int max_pos
     o->ms = 200;
     o->rate = 48000;
     o->channels = 2;
+    o->out = 0;
+    o->given = 0;
     o->npos = 0;
     int only_pos = 0;
     for (int i = first; i < argc; i++) {
         const char *a = argv[i];
         i64 *slot = 0;
+        if (!only_pos && a[0] == '-' && a[1] == 'o' && (allowed & OPT_O)) {
+            const char *v = a[2] ? a + 2 : (i + 1 < argc ? argv[++i] : 0);
+            if (!v || !*v) {
+                o_msg("ERROR usage", "option '-o' needs a file name");
+                return -1;
+            }
+            o->out = v;
+            o->given |= OPT_O;
+            continue;
+        }
         if (!only_pos && a[0] == '-' && a[1])
             slot = opt_slot(o, a[1], allowed);
         if (!only_pos && max_pos && str_eq(a, "--")) {
@@ -1150,9 +1264,10 @@ static int cmd_gen(int argc, char **argv)
 // ---------------------------------------------------------------------------------------------
 // PCM
 
-// <dir>/pcmC<card>D<device>p or <dir>/controlC<card>; card and device are below 100.
+// <dir>/pcmC<card>D<device>p, ...c or <dir>/controlC<card> (stream 0); card and device are
+// below 100.
 #define SND_PATH_MAX (sizeof(AUDIO_TONE_SND_DIR) + 24)
-static void snd_path(char *buf, const char *kind, i64 card, i64 device, int with_device)
+static void snd_path(char *buf, const char *kind, i64 card, i64 device, char stream)
 {
     const char *dir = AUDIO_TONE_SND_DIR "/";
     usize n = 0;
@@ -1161,7 +1276,7 @@ static void snd_path(char *buf, const char *kind, i64 card, i64 device, int with
     while (*kind)
         buf[n++] = *kind++;
     i64 nums[2] = { card, device };
-    for (int k = 0; k < (with_device ? 2 : 1); k++) {
+    for (int k = 0; k < (stream ? 2 : 1); k++) {
         if (k)
             buf[n++] = 'D';
         u32 v = (u32)nums[k];
@@ -1169,8 +1284,8 @@ static void snd_path(char *buf, const char *kind, i64 card, i64 device, int with
             buf[n++] = (char)('0' + v / 10u);
         buf[n++] = (char)('0' + v % 10u);
     }
-    if (with_device)
-        buf[n++] = 'p';
+    if (stream)
+        buf[n++] = stream;
     buf[n] = 0;
 }
 
@@ -1225,24 +1340,26 @@ static void hw_set_mask(struct k_hw_params *p, int param, u32 value)
     p->masks[param].bits[value >> 5] = 1u << (value & 31u);
 }
 
-static void hw_set_int(struct k_hw_params *p, int param, u32 value)
+static void hw_set_range(struct k_hw_params *p, int param, u32 lo, u32 hi)
 {
     struct k_interval *iv = hw_iv(p, param);
-    iv->min = value;
-    iv->max = value;
+    iv->min = lo;
+    iv->max = hi;
     iv->flags = IV_INTEGER;
 }
 
-static void hw_base(struct k_hw_params *p, const struct tone *t)
+static void hw_set_int(struct k_hw_params *p, int param, u32 value) { hw_set_range(p, param, value, value); }
+
+static void hw_base(struct k_hw_params *p, u32 rate, u32 channels)
 {
     hw_any(p);
     hw_set_mask(p, HW_ACCESS, PCM_ACCESS_RW_INTERLEAVED);
     hw_set_mask(p, HW_FORMAT, PCM_FORMAT_S16_LE);
     hw_set_mask(p, HW_SUBFORMAT, PCM_SUBFORMAT_STD);
     hw_set_int(p, HW_SAMPLE_BITS, 16);
-    hw_set_int(p, HW_FRAME_BITS, 16u * t->channels);
-    hw_set_int(p, HW_CHANNELS, t->channels);
-    hw_set_int(p, HW_RATE, t->rate);
+    hw_set_int(p, HW_FRAME_BITS, 16u * channels);
+    hw_set_int(p, HW_CHANNELS, channels);
+    hw_set_int(p, HW_RATE, rate);
 }
 
 static u32 iv_lo(struct k_hw_params *p, int param)
@@ -1308,29 +1425,96 @@ static int pcm_status(long fd, struct k_pcm_status *st, int print)
     return 0;
 }
 
-// Configure the stream: try a 20 ms period and 4 periods within what the driver allows, else let
-// the driver choose. Reports what the driver accepted.
-static int pcm_setup(long fd, const struct tone *t, u32 *period, u32 *buffer)
+// The first refine: the requested rate and channels, interleaved S16_LE. When the driver refuses
+// them, prints what it takes for any rate and channel count.
+static int hw_refine_base(long fd, struct k_hw_params *p, u32 rate, u32 channels)
+{
+    hw_base(p, rate, channels);
+    long r = sys_ioctl(fd, PCM_IOCTL_HW_REFINE, p);
+    if (r) {
+        o_err("hw_refine for the requested rate and channels", r);
+        hw_any(p);
+        hw_set_mask(p, HW_ACCESS, PCM_ACCESS_RW_INTERLEAVED);
+        if (!sys_ioctl(fd, PCM_IOCTL_HW_REFINE, p))
+            o_hw("hw_supported", p);
+        return RC_IOCTL;
+    }
+    o_hw("hw_refine", p);
+    return RC_OK;
+}
+
+// Prints what HW_PARAMS accepted and takes the period and buffer sizes from it.
+static int hw_accepted(struct k_hw_params *p, u32 rate, u32 channels, u32 *period, u32 *buffer)
+{
+    o_begin("hw_params");
+    o_ks("access", p->masks[HW_ACCESS].bits[0] == (1u << PCM_ACCESS_RW_INTERLEAVED) ? "RW_INTERLEAVED" : "?");
+    o_ks("format", p->masks[HW_FORMAT].bits[0] == (1u << PCM_FORMAT_S16_LE) ? "S16_LE" : "?");
+    o_iv(p, "rate", HW_RATE);
+    o_iv(p, "channels", HW_CHANNELS);
+    o_iv(p, "sample_bits", HW_SAMPLE_BITS);
+    o_iv(p, "frame_bits", HW_FRAME_BITS);
+    o_iv(p, "period_frames", HW_PERIOD_SIZE);
+    o_iv(p, "periods", HW_PERIODS);
+    o_iv(p, "buffer_frames", HW_BUFFER_SIZE);
+    o_kv("msbits", p->msbits);
+    o_kv("rate_num", p->rate_num);
+    o_kv("rate_den", p->rate_den);
+    o_kv("fifo_size", (i64)p->fifo_size);
+    o_kx("info", p->info);
+    o_end();
+    if (iv_lo(p, HW_RATE) != rate || iv_lo(p, HW_CHANNELS) != channels ||
+        p->masks[HW_FORMAT].bits[0] != (1u << PCM_FORMAT_S16_LE)) {
+        o_msg("ERROR", "the driver configured something other than requested");
+        return RC_IOCTL;
+    }
+    *period = iv_lo(p, HW_PERIOD_SIZE);
+    *buffer = iv_lo(p, HW_BUFFER_SIZE);
+    if (!*period || *buffer < *period) {
+        o_msg("ERROR", "the driver gave no usable period or buffer size");
+        return RC_IOCTL;
+    }
+    return RC_OK;
+}
+
+static int sw_setup(long fd, u32 period, u32 buffer)
+{
+    static struct k_sw_params sw;
+    mem_zero(&sw, sizeof(sw));
+    sw.period_step = 1;
+    sw.avail_min = period;
+    sw.xfer_align = 1;
+    // Playback starts when the buffer is full, or by the drain; capture is started by an
+    // explicit START. A full buffer stops the stream: an underrun, or for capture an overrun.
+    sw.start_threshold = buffer;
+    sw.stop_threshold = buffer;
+    long r = sys_ioctl(fd, PCM_IOCTL_SW_PARAMS, &sw);
+    if (r) {
+        o_err("sw_params", r);
+        return RC_IOCTL;
+    }
+    o_begin("sw_params");
+    o_kv("avail_min", (i64)sw.avail_min);
+    o_kv("start_threshold", (i64)sw.start_threshold);
+    o_kv("stop_threshold", (i64)sw.stop_threshold);
+    o_kv("boundary", (i64)sw.boundary);
+    o_end();
+    return RC_OK;
+}
+
+// Configure the playback stream: try a 20 ms period and 4 periods within what the driver allows,
+// else let the driver choose. Reports what the driver accepted.
+static int pcm_setup(long fd, u32 rate, u32 channels, u32 *period, u32 *buffer)
 {
     static struct k_hw_params p;
     long r;
 
-    hw_base(&p, t);
-    r = sys_ioctl(fd, PCM_IOCTL_HW_REFINE, &p);
-    if (r) {
-        o_err("hw_refine for the requested rate and channels", r);
-        hw_any(&p);
-        hw_set_mask(&p, HW_ACCESS, PCM_ACCESS_RW_INTERLEAVED);
-        if (!sys_ioctl(fd, PCM_IOCTL_HW_REFINE, &p))
-            o_hw("hw_supported", &p);
+    if (hw_refine_base(fd, &p, rate, channels))
         return RC_IOCTL;
-    }
-    o_hw("hw_refine", &p);
-    u32 ps = clamp_u32(t->rate / 50u, iv_lo(&p, HW_PERIOD_SIZE), iv_hi(&p, HW_PERIOD_SIZE));
+    u32 ps = clamp_u32(rate / 50u, iv_lo(&p, HW_PERIOD_SIZE), iv_hi(&p, HW_PERIOD_SIZE));
     u32 pc = clamp_u32(4u, iv_lo(&p, HW_PERIODS), iv_hi(&p, HW_PERIODS));
 
     for (int attempt = 1; attempt <= 2; attempt++) {
-        hw_base(&p, t);
+        hw_base(&p, rate, channels);
         if (attempt == 1) {
             hw_set_int(&p, HW_PERIOD_SIZE, ps);
             hw_set_int(&p, HW_PERIODS, pc);
@@ -1353,53 +1537,113 @@ static int pcm_setup(long fd, const struct tone *t, u32 *period, u32 *buffer)
         o_err("hw_params", r);
         return RC_IOCTL;
     }
-    o_begin("hw_params");
-    o_ks("access", p.masks[HW_ACCESS].bits[0] == (1u << PCM_ACCESS_RW_INTERLEAVED) ? "RW_INTERLEAVED" : "?");
-    o_ks("format", p.masks[HW_FORMAT].bits[0] == (1u << PCM_FORMAT_S16_LE) ? "S16_LE" : "?");
-    o_iv(&p, "rate", HW_RATE);
-    o_iv(&p, "channels", HW_CHANNELS);
-    o_iv(&p, "sample_bits", HW_SAMPLE_BITS);
-    o_iv(&p, "frame_bits", HW_FRAME_BITS);
-    o_iv(&p, "period_frames", HW_PERIOD_SIZE);
-    o_iv(&p, "periods", HW_PERIODS);
-    o_iv(&p, "buffer_frames", HW_BUFFER_SIZE);
-    o_kv("msbits", p.msbits);
-    o_kv("rate_num", p.rate_num);
-    o_kv("rate_den", p.rate_den);
-    o_kv("fifo_size", (i64)p.fifo_size);
-    o_kx("info", p.info);
-    o_end();
-    if (iv_lo(&p, HW_RATE) != t->rate || iv_lo(&p, HW_CHANNELS) != t->channels ||
-        p.masks[HW_FORMAT].bits[0] != (1u << PCM_FORMAT_S16_LE)) {
-        o_msg("ERROR", "the driver configured something other than requested");
-        return RC_IOCTL;
-    }
-    *period = iv_lo(&p, HW_PERIOD_SIZE);
-    *buffer = iv_lo(&p, HW_BUFFER_SIZE);
-    if (!*period || *buffer < *period) {
-        o_msg("ERROR", "the driver gave no usable period or buffer size");
-        return RC_IOCTL;
-    }
+    int rc = hw_accepted(&p, rate, channels, period, buffer);
+    return rc ? rc : sw_setup(fd, *period, *buffer);
+}
 
-    static struct k_sw_params sw;
-    mem_zero(&sw, sizeof(sw));
-    sw.period_step = 1;
-    sw.avail_min = *period;
-    sw.xfer_align = 1;
-    sw.start_threshold = *buffer; // starts when the buffer is full, or by the drain
-    sw.stop_threshold = *buffer;  // an empty buffer is an underrun
-    r = sys_ioctl(fd, PCM_IOCTL_SW_PARAMS, &sw);
+// The capture stream of the DSP's PCM driver (msm-pcm-q6) opens the DSP's read stream in every
+// HW_PARAMS and is left without it when that fails, so a second HW_PARAMS on the same open
+// device is not safe: every choice is made with HW_REFINE, and HW_PARAMS is called once. The
+// DSP also wants a period count of 2, 4, 8 or 16 and a period of 320..4096 bytes in steps of 32.
+#define DSP_PERIOD_BYTES_MIN 320u
+#define DSP_PERIOD_BYTES_MAX 4096u
+#define DSP_PERIOD_STEP 32u
+
+// The period in frames nearest to want that the DSP takes and that lies within lo..hi; 0 if none.
+static u32 dsp_period(u32 want, u32 lo, u32 hi, u32 frame_bytes)
+{
+    u32 unit = DSP_PERIOD_STEP / frame_bytes; // frames per 32 bytes
+    u32 ulo = (lo + unit - 1u) / unit, uhi = hi / unit;
+    if (ulo < DSP_PERIOD_BYTES_MIN / DSP_PERIOD_STEP)
+        ulo = DSP_PERIOD_BYTES_MIN / DSP_PERIOD_STEP;
+    if (uhi > DSP_PERIOD_BYTES_MAX / DSP_PERIOD_STEP)
+        uhi = DSP_PERIOD_BYTES_MAX / DSP_PERIOD_STEP;
+    if (ulo > uhi)
+        return 0;
+    return clamp_u32((want + unit / 2u) / unit, ulo, uhi) * unit;
+}
+
+// The period count of 2, 4, 8, 16 nearest to want within lo..hi (the smaller on a tie); 0 if none.
+static u32 dsp_periods(u32 want, u32 lo, u32 hi)
+{
+    u32 best = 0;
+    for (u32 v = 2; v <= 16; v <<= 1) {
+        u32 d = v > want ? v - want : want - v, bd = best > want ? best - want : want - best;
+        if (v >= lo && v <= hi && (!best || d < bd))
+            best = v;
+    }
+    return best;
+}
+
+// Configure the capture stream. Attempt 1: a 20 ms period and 4 periods, fitted to what the
+// driver and the DSP allow, checked with HW_REFINE. Attempt 2, when the driver refuses that:
+// HW_REFINE with the DSP's ranges, then the period nearest 20 ms is fixed and refined, then the
+// period count nearest 4, and the pair is refined once more. HW_PARAMS is called once, with the
+// pair that passed; when it fails, the device is closed and nothing is retried.
+static int capture_setup(long fd, u32 rate, u32 channels, u32 *period, u32 *buffer)
+{
+    static struct k_hw_params p;
+    u32 fb = 2u * channels, want = rate / 50u, ps = 0, pc = 0;
+    long r = -EINVAL;
+
+    if (hw_refine_base(fd, &p, rate, channels))
+        return RC_IOCTL;
+    u32 plo = iv_lo(&p, HW_PERIOD_SIZE), phi = iv_hi(&p, HW_PERIOD_SIZE);
+    u32 clo = iv_lo(&p, HW_PERIODS), chi = iv_hi(&p, HW_PERIODS);
+    for (int attempt = 1; attempt <= 2 && r; attempt++) {
+        if (attempt == 1) {
+            ps = dsp_period(want, plo, phi, fb);
+            pc = dsp_periods(4u, clo, chi);
+        } else {
+            // The DSP's ranges, then one parameter at a time, each choice refined.
+            hw_base(&p, rate, channels);
+            hw_set_range(&p, HW_PERIOD_SIZE, DSP_PERIOD_BYTES_MIN / fb, DSP_PERIOD_BYTES_MAX / fb);
+            hw_set_range(&p, HW_PERIODS, 2, 16);
+            ps = pc = 0;
+            r = sys_ioctl(fd, PCM_IOCTL_HW_REFINE, &p);
+            if (!r && (ps = dsp_period(want, iv_lo(&p, HW_PERIOD_SIZE), iv_hi(&p, HW_PERIOD_SIZE), fb)) != 0) {
+                hw_set_int(&p, HW_PERIOD_SIZE, ps);
+                r = sys_ioctl(fd, PCM_IOCTL_HW_REFINE, &p);
+                if (!r)
+                    pc = dsp_periods(4u, iv_lo(&p, HW_PERIODS), iv_hi(&p, HW_PERIODS));
+            }
+        }
+        r = -EINVAL;
+        if (ps && pc) {
+            hw_base(&p, rate, channels);
+            hw_set_int(&p, HW_PERIOD_SIZE, ps);
+            hw_set_int(&p, HW_PERIODS, pc);
+            r = sys_ioctl(fd, PCM_IOCTL_HW_REFINE, &p);
+        }
+        o_begin("hw_refine_try");
+        o_kv("attempt", attempt);
+        o_kv("period_frames", ps);
+        o_kv("periods", pc);
+        o_ks("result", r ? errno_name(-r) : "ok");
+        o_end();
+    }
     if (r) {
-        o_err("sw_params", r);
+        o_msg("ERROR", "no period size and count that both the driver and the DSP take");
         return RC_IOCTL;
     }
-    o_begin("sw_params");
-    o_kv("avail_min", (i64)sw.avail_min);
-    o_kv("start_threshold", (i64)sw.start_threshold);
-    o_kv("stop_threshold", (i64)sw.stop_threshold);
-    o_kv("boundary", (i64)sw.boundary);
-    o_end();
-    return RC_OK;
+    hw_base(&p, rate, channels);
+    hw_set_int(&p, HW_PERIOD_SIZE, ps);
+    hw_set_int(&p, HW_PERIODS, pc);
+    r = sys_ioctl(fd, PCM_IOCTL_HW_PARAMS, &p);
+    if (r) {
+        o_err("hw_params (called once; not retried on this device)", r);
+        return RC_IOCTL;
+    }
+    int rc = hw_accepted(&p, rate, channels, period, buffer);
+    if (!rc && (*period != ps || *period * fb > DSP_PERIOD_BYTES_MAX)) {
+        o_msg("ERROR", "the driver configured another period than the one refined");
+        rc = RC_IOCTL;
+    }
+    if (!rc)
+        rc = sw_setup(fd, *period, *buffer);
+    if (rc)
+        sys_ioctl(fd, PCM_IOCTL_DROP, 0);
+    return rc;
 }
 
 static int play_stream(long fd, const struct tone *t)
@@ -1423,7 +1667,7 @@ static int play_stream(long fd, const struct tone *t)
         return result(RC_IOCTL, "ioctl_failed");
     }
     print_pcm_info("pcm_info", &pi);
-    int rc = pcm_setup(fd, t, &period, &buffer);
+    int rc = pcm_setup(fd, t->rate, t->channels, &period, &buffer);
     if (rc)
         return result(rc, "not_supported");
     r = sys_ioctl(fd, PCM_IOCTL_PREPARE, 0);
@@ -1543,7 +1787,7 @@ static int cmd_play(int argc, char **argv)
         return result(RC_USAGE, "refused");
     tone_setup(&t, &o);
     print_request(&t, &o, 1);
-    snd_path(path, "pcmC", o.card, o.device, 1);
+    snd_path(path, "pcmC", o.card, o.device, 'p');
     long fd = sys_open(path, OPEN_PCM);
     o_begin("open");
     o_s(" path=");
@@ -1555,6 +1799,540 @@ static int cmd_play(int argc, char **argv)
         return result(RC_OPEN, "open_failed");
     }
     int rc = play_stream(fd, &t);
+    sys_close(fd);
+    return rc;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Record: capture, levels, WAV file
+//
+// Levels are integer-only. Over n samples x of one channel, with the exact sums S1 = sum x and
+// S2 = sum x^2:
+//   mean square                  S2 / n                     (rms_raw_dbfs)
+//   mean square, mean removed    (n S2 - S1^2) / n^2        (rms_dbfs; n S2 and S1^2 in 128 bits)
+//   dBFS = 10 log10(mean square / 32767^2) = 10 log10(2) (log2(numerator) - log2(denominator))
+// log2 is a normalised 32-bit mantissa squared once per result bit (20 fractional bits, error
+// below 2^-20), so a level printed with one decimal is within 0.05 dB of the exact value plus
+// less than 0.001 dB. 0 dBFS is a peak or an RMS of 32767; no energy at all prints -inf.
+
+#define LOG2_FRAC 20
+
+// log2(hi * 2^64 + lo) with LOG2_FRAC fractional bits; 0 for 0 (callers test for 0 themselves).
+static i32 log2_fx(u64 hi, u64 lo)
+{
+    if (!hi && !lo)
+        return 0;
+    i32 e = 31;
+    while (hi || (lo >> 32)) {
+        lo = (lo >> 1) | (hi << 63);
+        hi >>= 1;
+        e++;
+    }
+    u32 m = (u32)lo;
+    while (!(m >> 31)) {
+        m <<= 1;
+        e--;
+    }
+    // value = m / 2^31 * 2^e with m / 2^31 in [1, 2): square it; at 2 or above, halve it and
+    // that bit of the logarithm is 1.
+    i32 r = e << LOG2_FRAC;
+    for (i32 bit = 1 << (LOG2_FRAC - 1); bit; bit >>= 1) {
+        u64 sq = (u64)m * m;
+        if (sq >> 63) {
+            m = (u32)(sq >> 32);
+            r += bit;
+        } else {
+            m = (u32)(sq >> 31);
+        }
+    }
+    return r;
+}
+
+// x * y as a 128-bit value.
+static void mul_wide(u64 x, u64 y, u64 *hi, u64 *lo)
+{
+    u64 xl = (u32)x, xh = x >> 32, yl = (u32)y, yh = y >> 32;
+    u64 ll = xl * yl, lh = xl * yh, hl = xh * yl;
+    u64 mid = (ll >> 32) + (u32)lh + (u32)hl;
+    *lo = (mid << 32) | (u32)ll;
+    *hi = xh * yh + (lh >> 32) + (hl >> 32) + (mid >> 32);
+}
+
+// A number of tenths as -12.3.
+static void o_tenths(i64 t)
+{
+    u32 a = (u32)(t < 0 ? -t : t);
+    if (t < 0)
+        o_c('-');
+    o_u(a / 10u);
+    o_c('.');
+    o_c((char)('0' + a % 10u));
+}
+
+// 10 log10 of a power ratio given as its log2 (LOG2_FRAC bits), one decimal; -inf for none.
+// 100 log10(2) = 30.10299957 tenths of a dB per unit of log2; 1972830 = round(that * 2^16).
+static void o_db(int none, i64 l2)
+{
+    if (none) {
+        o_s("-inf");
+        return;
+    }
+    u64 a = (u64)(l2 < 0 ? -l2 : l2) * 1972830u;
+    i64 t = (i64)((a + (1ull << (LOG2_FRAC + 15))) >> (LOG2_FRAC + 16));
+    o_tenths(l2 < 0 ? -t : t);
+}
+
+struct level {
+    i64 sum; // the whole capture
+    u64 sum2;
+    i32 min, max;
+    u32 clipped;
+    i64 bsum; // the current 100 ms block
+    u64 bsum2;
+    u32 bpeak;
+};
+
+static struct {
+    u32 rate, channels, ms;
+    u32 frames; // requested: rate * ms / 1000
+    u32 kept;   // counted in the levels and written to the file
+    u32 block, block_start, block_end;
+    i32 log2_fs; // log2(32767^2)
+    struct level lv[CH_MAX];
+} rec;
+
+static struct {
+    const char *path;
+    long fd; // -1: no file
+    u32 frames;
+} wav;
+
+// One period, the most one read asks for.
+static u8 rec_buf[DSP_PERIOD_BYTES_MAX];
+
+static void rec_init(u32 rate, u32 channels, u32 ms)
+{
+    mem_zero(&rec, sizeof(rec));
+    rec.rate = rate;
+    rec.channels = channels;
+    rec.ms = ms;
+    rec.frames = rate * ms / 1000u;
+    rec.block_end = rate / 10u;
+    rec.log2_fs = log2_fx(0, 32767ull * 32767ull);
+    for (u32 c = 0; c < CH_MAX; c++) {
+        rec.lv[c].min = 32767;
+        rec.lv[c].max = -32768;
+    }
+    wav.fd = -1;
+}
+
+// Block k holds frames rate * k / 10 up to rate * (k + 1) / 10: its RMS with the block's own
+// mean removed, and its peak, per channel.
+static void rec_block_line(void)
+{
+    u32 n = rec.kept - rec.block_start;
+    i64 l2n = log2_fx(0, n);
+    o_begin("block");
+    o_kv("i", rec.block);
+    o_kv("start_ms", (i64)rec.block * 100);
+    o_kv("frames", n);
+    o_s(" rms_dbfs=");
+    for (u32 c = 0; c < rec.channels; c++) {
+        struct level *s = &rec.lv[c];
+        u64 a = (u64)(s->bsum < 0 ? -s->bsum : s->bsum);
+        u64 v = (u64)n * s->bsum2 - a * a; // below 2^55 for 4801 frames
+        if (c)
+            o_c(',');
+        o_db(!v, log2_fx(0, v) - 2 * l2n - rec.log2_fs);
+    }
+    o_s(" peak=");
+    for (u32 c = 0; c < rec.channels; c++) {
+        struct level *s = &rec.lv[c];
+        if (c)
+            o_c(',');
+        o_u(s->bpeak);
+        s->bsum = 0;
+        s->bsum2 = 0;
+        s->bpeak = 0;
+    }
+    o_end();
+    rec.block++;
+    rec.block_start = rec.kept;
+    rec.block_end = (rec.block + 1u) * rec.rate / 10u;
+}
+
+static void rec_take(const u8 *p, u32 n)
+{
+    for (u32 i = 0; i < n; i++) {
+        for (u32 c = 0; c < rec.channels; c++, p += 2) {
+            i32 x = (i16)(u16)(p[0] | (u32)p[1] << 8);
+            u32 a = (u32)(x < 0 ? -x : x);
+            struct level *s = &rec.lv[c];
+            s->sum += x;
+            s->sum2 += a * a;
+            s->bsum += x;
+            s->bsum2 += a * a;
+            if (x < s->min)
+                s->min = x;
+            if (x > s->max)
+                s->max = x;
+            if (x == -32768 || x == 32767)
+                s->clipped++;
+            if (a > s->bpeak)
+                s->bpeak = a;
+        }
+        if (++rec.kept == rec.block_end)
+            rec_block_line();
+    }
+}
+
+// zero: every sample 0; constant: every sample the same other value; clipping: a sample at
+// -32768 or 32767; signal: anything else (noise and sound alike); none: nothing captured.
+static const char *verdict(const struct level *s, u32 n)
+{
+    if (!n)
+        return "none";
+    if (s->min == s->max)
+        return s->min ? "constant" : "zero";
+    return s->clipped ? "clipping" : "signal";
+}
+
+static void rec_level_lines(void)
+{
+    u32 n = rec.kept;
+    i64 l2n = log2_fx(0, n);
+    for (u32 c = 0; c < rec.channels; c++) {
+        const struct level *s = &rec.lv[c];
+        i32 lo = n ? s->min : 0, hi = n ? s->max : 0;
+        u32 peak = (u32)(-lo > hi ? -lo : hi);
+        u64 a = (u64)(s->sum < 0 ? -s->sum : s->sum), h1, l1, h2, l2, rem;
+        mul_wide(n, s->sum2, &h1, &l1);
+        mul_wide(a, a, &h2, &l2);
+        u64 vl = l1 - l2, vh = h1 - h2 - (l1 < l2 ? 1u : 0u); // n S2 - S1^2, never negative
+        o_begin("level");
+        o_kv("ch", c);
+        o_kv("frames", n);
+        o_kv("peak", peak);
+        o_s(" peak_dbfs=");
+        o_db(!peak, log2_fx(0, (u64)peak * peak) - rec.log2_fs);
+        o_s(" rms_dbfs=");
+        o_db(!(vh | vl), log2_fx(vh, vl) - 2 * l2n - rec.log2_fs);
+        o_s(" rms_raw_dbfs=");
+        o_db(!s->sum2, log2_fx(0, s->sum2) - l2n - rec.log2_fs);
+        o_s(" dc="); // the mean in LSB, rounded to a tenth
+        u64 q = n ? u64_divmod(a * 10u + n / 2u, n, &rem) : 0;
+        o_tenths(s->sum < 0 ? -(i64)q : (i64)q);
+        o_kv("clipped", s->clipped);
+        o_kv("min", lo);
+        o_kv("max", hi);
+        o_ks("verdict", verdict(s, n));
+        o_end();
+    }
+}
+
+static void put_le(u8 *p, u32 v, u32 bytes)
+{
+    for (u32 i = 0; i < bytes; i++, v >>= 8)
+        p[i] = (u8)v;
+}
+
+// The 44-byte header of a PCM WAV file: RIFF/WAVE, fmt (PCM, 16 bits), data.
+static void wav_header(u8 *h, u32 frames)
+{
+    static const u8 tmpl[44] = {
+        'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 'd', 'a', 't', 'a', 0, 0, 0, 0,
+    };
+    u32 align = 2u * rec.channels, data = frames * align;
+    for (u32 i = 0; i < sizeof(tmpl); i++)
+        h[i] = tmpl[i];
+    put_le(h + 4, 36u + data, 4);
+    put_le(h + 22, rec.channels, 2);
+    put_le(h + 24, rec.rate, 4);
+    put_le(h + 28, rec.rate * align, 4);
+    put_le(h + 32, align, 2);
+    put_le(h + 40, data, 4);
+}
+
+// Opens the output file (created or emptied) and writes the header for the requested length;
+// wav_finish rewrites it for the frames written. Returns an rc; *word is its result word.
+static int wav_open(const char *path, const char **word)
+{
+    static u8 h[44];
+    wav.path = path;
+    wav.frames = 0;
+    wav.fd = sys_create(path);
+    o_begin("wav_open");
+    o_s(" path=");
+    o_qs(path);
+    o_ks("result", wav.fd < 0 ? errno_name(-wav.fd) : "ok");
+    o_end();
+    if (wav.fd < 0) {
+        o_err("open the output file", wav.fd);
+        wav.fd = -1;
+        *word = "open_failed";
+        return RC_OPEN;
+    }
+    if (sys_is_regular(0, wav.fd) != 1) { // changed since the check before the device was opened
+        o_msg("ERROR refused:", "the output file is not a regular file; nothing was written");
+        sys_close_file(wav.fd);
+        wav.fd = -1;
+        *word = "refused";
+        return RC_USAGE;
+    }
+    wav_header(h, rec.frames);
+    int r = write_all(wav.fd, h, sizeof(h));
+    if (r) {
+        o_err("write the output file", r);
+        sys_close_file(wav.fd);
+        wav.fd = -1;
+        *word = "write_failed";
+        return RC_IOCTL;
+    }
+    return RC_OK;
+}
+
+static int wav_finish(void)
+{
+    static u8 h[44];
+    if (wav.fd < 0)
+        return 0;
+    wav_header(h, wav.frames);
+    long r = sys_rewind(wav.fd);
+    if (!r)
+        r = write_all(wav.fd, h, sizeof(h));
+    long c = sys_close_file(wav.fd);
+    wav.fd = -1;
+    if (!r)
+        r = c;
+    o_begin("wav");
+    o_s(" path=");
+    o_qs(wav.path);
+    o_kv("frames", wav.frames);
+    o_kv("bytes", 44 + (i64)wav.frames * 2 * rec.channels);
+    o_ks("header", r ? errno_name(-r) : "ok");
+    o_end();
+    if (r)
+        o_err("finish the output file", r);
+    return r ? -1 : 0;
+}
+
+// The output file must not be under /dev, /proc or /sys, and if it exists it must be a regular
+// file (it is replaced). Checked before anything is opened.
+static int check_out_path(const char *path)
+{
+    static const char *const refused[] = { "/dev/", "/proc/", "/sys/" };
+    for (u32 i = 0; i < COUNT(refused); i++) {
+        const char *a = refused[i], *b = path;
+        while (*a && *a == *b)
+            a++, b++;
+        if (!*a) {
+            o_begin("ERROR refused out=");
+            o_qs(path);
+            o_s(" is under ");
+            o_s(refused[i]);
+            o_end();
+            return -1;
+        }
+    }
+    long k = sys_is_regular(path, -1);
+    if (k == 1 || k == -ENOENT)
+        return 0;
+    o_begin("ERROR refused out=");
+    o_qs(path);
+    if (k == 0) {
+        o_s(" exists and is not a regular file");
+    } else {
+        o_s(" cannot be checked");
+        o_ks("errno", errno_name(-k));
+    }
+    o_end();
+    return -1;
+}
+
+static int record_stream(long fd, const char *out)
+{
+    struct k_pcm_info pi;
+    struct k_pcm_status st;
+    int ver = 0;
+    u32 period = 0, buffer = 0;
+    const char *word = "ok";
+    long r;
+
+    r = sys_ioctl(fd, PCM_IOCTL_PVERSION, &ver);
+    if (r) {
+        o_err("pcm pversion", r);
+        return result(RC_IOCTL, "ioctl_failed");
+    }
+    o_version("pcm_version", ver);
+    mem_zero(&pi, sizeof(pi));
+    r = sys_ioctl(fd, PCM_IOCTL_INFO, &pi);
+    if (r) {
+        o_err("pcm info", r);
+        return result(RC_IOCTL, "ioctl_failed");
+    }
+    print_pcm_info("pcm_info", &pi);
+    int rc = capture_setup(fd, rec.rate, rec.channels, &period, &buffer);
+    if (rc)
+        return result(rc, "not_supported");
+    r = sys_ioctl(fd, PCM_IOCTL_PREPARE, 0);
+    if (r) {
+        o_err("prepare", r);
+        sys_ioctl(fd, PCM_IOCTL_DROP, 0);
+        return result(RC_IOCTL, "ioctl_failed");
+    }
+    o_msg("prepare", "ok");
+    if (out && (rc = wav_open(out, &word)) != RC_OK) {
+        sys_ioctl(fd, PCM_IOCTL_DROP, 0);
+        return result(rc, word);
+    }
+
+    // One period per read (the DSP's capture driver copies one period at a time); a read that
+    // returns less is followed by one for the rest of that period.
+    u32 frame_bytes = 2u * rec.channels;
+    u32 buffer_ms = (buffer < 4000000u ? buffer : 4000000u) * 1000u / rec.rate + 1u;
+    u32 deadline = rec.ms + 2u * buffer_ms + SLACK_MS;
+    u32 frames_read = 0, reads = 0, short_reads = 0, waits = 0, got = 0;
+    i64 first_ms = -1;
+    u32 start = now_ms();
+    r = sys_ioctl(fd, PCM_IOCTL_START, 0);
+    if (r) {
+        o_err("start", r);
+        rc = RC_IOCTL;
+        word = "ioctl_failed";
+    } else {
+        o_msg("start", "ok");
+    }
+    while (rc == RC_OK && rec.kept < rec.frames) {
+        u8 *p = rec_buf + got * frame_bytes;
+        struct k_xferi x = { 0, p, period - got };
+        r = sys_ioctl(fd, PCM_IOCTL_READI_FRAMES, &x);
+        if (!r && x.result > 0) {
+            u32 n = (u32)x.result < period - got ? (u32)x.result : period - got;
+            u32 keep = rec.frames - rec.kept < n ? rec.frames - rec.kept : n;
+            if (first_ms < 0)
+                first_ms = now_ms() - start;
+            frames_read += n;
+            reads++;
+            got += n;
+            if (got < period)
+                short_reads++;
+            else
+                got = 0;
+            rec_take(p, keep);
+            if (wav.fd >= 0 && keep) {
+                int w = write_all(wav.fd, p, keep * frame_bytes);
+                if (w) {
+                    o_err("write the output file", w);
+                    rc = RC_IOCTL;
+                    word = "write_failed";
+                } else {
+                    wav.frames += keep;
+                }
+            }
+            continue;
+        }
+        if (!r || r == -EAGAIN || r == -EINTR) {
+            if (now_ms() - start > deadline) {
+                o_begin("ERROR timeout reading");
+                o_kv("frames_read", frames_read);
+                o_kv("of", rec.frames);
+                o_end();
+                rc = RC_TIMEOUT;
+                word = "timeout";
+                break;
+            }
+            sleep_ms(REC_WAIT_MS);
+            waits++;
+            continue;
+        }
+        if (r == -EPIPE) {
+            o_begin("ERROR overrun");
+            o_s(" errno=EPIPE");
+            o_kv("frames_read", frames_read);
+            o_kv("of", rec.frames);
+            o_end();
+            rc = RC_UNDERRUN;
+            word = "overrun";
+            break;
+        }
+        o_err("readi", r);
+        rc = RC_IOCTL;
+        word = "ioctl_failed";
+    }
+    u32 elapsed = now_ms() - start;
+    if (rec.kept > rec.block_start)
+        rec_block_line(); // the last block, shorter than 100 ms
+    o_begin("read");
+    o_kv("frames_read", frames_read);
+    o_kv("frames_kept", rec.kept);
+    o_kv("of", rec.frames);
+    o_kv("period_frames", period);
+    o_kv("reads", reads);
+    o_kv("short_reads", short_reads);
+    o_kv("waits", waits);
+    o_kv("first_data_ms", first_ms);
+    o_kv("elapsed_ms", elapsed);
+    o_end();
+    pcm_status(fd, &st, 1);
+    r = sys_ioctl(fd, PCM_IOCTL_DROP, 0);
+    if (r)
+        o_err("drop", r);
+    rec_level_lines();
+    if (wav_finish() && rc == RC_OK) {
+        rc = RC_IOCTL;
+        word = "write_failed";
+    }
+    return result(rc, word);
+}
+
+static int cmd_record(int argc, char **argv)
+{
+    struct opts o;
+    char path[SND_PATH_MAX];
+    o_begin("tool=audio-tone version=1");
+    o_end();
+    if (parse_args(argc, argv, 2, OPT_C | OPT_D | OPT_T | OPT_R | OPT_N | OPT_O, 0, &o))
+        return result(RC_USAGE, "usage");
+    if (!(o.given & OPT_T))
+        o.ms = REC_MS_DEFAULT;
+    if (!(o.given & OPT_N))
+        o.channels = REC_CH_DEFAULT;
+    int bad = check_range("rate", o.rate, RATE_MIN, RATE_MAX);
+    bad |= check_range("channels", o.channels, CH_MIN, CH_MAX);
+    bad |= check_range("ms", o.ms, MS_MIN, REC_MS_MAX);
+    bad |= check_card_opts(&o);
+    if (o.out)
+        bad |= check_out_path(o.out);
+    if (bad)
+        return result(RC_USAGE, "refused");
+    rec_init((u32)o.rate, (u32)o.channels, (u32)o.ms);
+    o_begin("request");
+    o_kv("card", o.card);
+    o_kv("device", o.device);
+    o_kv("rate", rec.rate);
+    o_kv("channels", rec.channels);
+    o_kv("ms", rec.ms);
+    o_s(" format=S16_LE");
+    o_kv("frames", rec.frames);
+    o_s(" out=");
+    if (o.out)
+        o_qs(o.out);
+    else
+        o_s("none");
+    o_end();
+    snd_path(path, "pcmC", o.card, o.device, 'c');
+    long fd = sys_open(path, OPEN_PCM);
+    o_begin("open");
+    o_s(" path=");
+    o_s(path);
+    o_ks("result", fd < 0 ? errno_name(-fd) : "ok");
+    o_end();
+    if (fd < 0) {
+        o_err(fd == -EBUSY ? "open: in use by another program" : "open", fd);
+        return result(RC_OPEN, "open_failed");
+    }
+    int rc = record_stream(fd, o.out);
     sys_close(fd);
     return rc;
 }
@@ -2157,19 +2935,31 @@ static int cmd_info(int argc, char **argv)
                 print_pcm_info("pcm_device", &pi);
         }
     }
-    mem_zero(&pi, sizeof(pi));
-    pi.device = (u32)o.device;
-    pi.stream = PCM_STREAM_PLAYBACK;
-    long r = sys_ioctl(fd, CTL_IOCTL_PCM_INFO, &pi);
+    // The playback and the capture stream of the selected device.
+    int found = 0;
+    for (int stream = PCM_STREAM_PLAYBACK; stream <= PCM_STREAM_CAPTURE; stream++) {
+        mem_zero(&pi, sizeof(pi));
+        pi.device = (u32)o.device;
+        pi.stream = stream;
+        long r = sys_ioctl(fd, CTL_IOCTL_PCM_INFO, &pi);
+        if (r) {
+            o_begin("no_stream");
+            o_kv("device", o.device);
+            o_ks("stream", stream == PCM_STREAM_PLAYBACK ? "playback" : "capture");
+            o_ks("errno", errno_name(-r));
+            o_end();
+            continue;
+        }
+        print_pcm_info("pcm_info", &pi);
+        found++;
+    }
     sys_close(fd);
-    if (r) {
-        o_begin("ERROR no playback stream");
+    if (!found) {
+        o_begin("ERROR no playback or capture stream");
         o_kv("device", o.device);
-        o_ks("errno", errno_name(-r));
         o_end();
         return result(RC_OPEN, "not_found");
     }
-    print_pcm_info("pcm_info", &pi);
     return result(RC_OK, "ok");
 }
 
@@ -2183,6 +2973,8 @@ static int run(int argc, char **argv)
         return cmd_gen(argc, argv);
     if (str_eq(cmd, "play"))
         return cmd_play(argc, argv);
+    if (str_eq(cmd, "record"))
+        return cmd_record(argc, argv);
     if (str_eq(cmd, "info"))
         return cmd_info(argc, argv);
     if (str_eq(cmd, "ctl"))

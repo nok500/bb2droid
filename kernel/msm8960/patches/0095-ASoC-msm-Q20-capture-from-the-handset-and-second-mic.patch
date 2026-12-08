@@ -1,0 +1,341 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ASoC: msm: Q20: capture from the handset and second
+ microphones
+
+Capture through the audio DSP from the two microphones, test
+configuration only (q20_audio=play).
+
+The card gets the back end SLIMBUS_0_TX as msm8960.c has it: the DSP's
+AFE port 0x4001 (msm-dai-q6.16385, registered by the previous patch) on
+the codec's tabla_tx1, 48 kHz.  It carries one channel (codec port SLIM
+TX7) or two (SLIM TX7 and TX8); the card control "SLIM_0_TX Channels"
+chooses (One at boot).  hw_params gives the codec's TX channel numbers
+to the AFE port and back to the codec, as msm8960_hw_params does for
+capture.  MultiMedia1's capture stream is connected to it by the
+routing control "MultiMedia1 Mixer SLIM_0_TX", off at boot.
+
+The capture link is optional.  ASoC completes a card only when every
+link's DAIs are there, so a missing msm-dai-q6.16385 would also take
+the speaker down.  The card therefore looks for that device at its
+probe and, when it has no driver bound (no DAI), registers without the
+SLIMBUS_0_TX link, playback only, and says so.
+
+The microphone wiring is BB10's, read from its stock codec sequences:
+the handset microphone on AMIC4 with MIC BIAS2, the second microphone
+on AMIC3 with MIC BIAS3, both with external bias; BB10 takes them
+through decimators 3 and 4.  So "Handset Mic" -> MIC BIAS2 External ->
+AMIC4 and "Second Mic" -> MIC BIAS3 External -> AMIC3.  A bias comes on
+only while a capture stream runs and the codec's mixer controls connect
+its microphone to an open SLIM TX port.  BB10 switches no GPIO for its
+microphone paths, and neither does the card.
+
+The gains stay at their lowest at boot ("DEC3 Volume" 0 is -84 dB);
+user space raises them.  The DSP's SLIMbus satellite is served for the
+TX channel by the adoptsat code, which handles CONNECT_SINK as it
+handles CONNECT_SRC.  The headset microphone (AMIC2, biased by the
+headset chip) is not part of this.
+---
+ sound/soc/msm/Kconfig       |  11 ++-
+ sound/soc/msm/q20-classic.c | 187 +++++++++++++++++++++++++++++++++++++++++---
+ 2 files changed, 182 insertions(+), 16 deletions(-)
+
+diff --git a/sound/soc/msm/Kconfig b/sound/soc/msm/Kconfig
+index ff67a83..a63bd36 100644
+--- a/sound/soc/msm/Kconfig
++++ b/sound/soc/msm/Kconfig
+@@ -139,7 +139,7 @@ config SND_SOC_QDSP6V2
+ 	 q6afe interfaces to DSP using apr.
+ 
+ config SND_SOC_Q20_CLASSIC
+-	bool "BlackBerry Classic: speaker card through the audio DSP (test aid)"
++	bool "BlackBerry Classic: speaker and microphone card through the audio DSP (test aid)"
+ 	depends on Q20_AUDIO_PLAY && SND_SOC
+ 	select SND_SOC_QDSP6
+ 	select SND_SOC_WCD9310
+@@ -147,9 +147,12 @@ config SND_SOC_Q20_CLASSIC
+ 	  The sound card of q20_audio=play (arch/arm/mach-msm/board-q20-audio.c):
+ 	  one playback stream (MultiMedia1) through the audio DSP BB10 left
+ 	  running, to the WCD9310 codec's SLIMbus RX port and its LINEOUT2/4
+-	  outputs.  Every gain starts at its lowest value; the speaker
+-	  amplifier is not switched by the card.  No voice: q6voice.c is not
+-	  built (q20-voice-off.c answers msm-pcm-routing.c instead).
++	  outputs, and one capture stream (MultiMedia1) from the codec's
++	  SLIMbus TX port: the handset and second microphones (AMIC4 and
++	  AMIC3), one or two channels.  Every gain starts at its lowest
++	  value; the speaker amplifier follows the speaker path once
++	  q20_audio_amp= names its pin.  No voice: q6voice.c is not built
++	  (q20-voice-off.c answers msm-pcm-routing.c instead).
+ 	  Bound only when the board registers its device.
+ 
+ config SND_SOC_MSM8960
+diff --git a/sound/soc/msm/q20-classic.c b/sound/soc/msm/q20-classic.c
+index 70294d1..2930ff7 100644
+--- a/sound/soc/msm/q20-classic.c
++++ b/sound/soc/msm/q20-classic.c
+@@ -1,8 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* Copyright The bb2droid Authors */
+ /*
+- * BlackBerry Classic (Q20): a sound card for the speaker path through the
+- * audio DSP (CONFIG_SND_SOC_Q20_CLASSIC, test configuration only).
++ * BlackBerry Classic (Q20): a sound card for the speaker and the
++ * microphones through the audio DSP (CONFIG_SND_SOC_Q20_CLASSIC, test
++ * configuration only).
+  *
+  * Bound only when arch/arm/mach-msm/board-q20-audio.c registers the device
+  * "q20-classic-snd" (q20_audio=play), after it has adopted the DSP's
+@@ -10,12 +11,34 @@
+  * platform data is the name of the codec device the wcd9xxx core created
+  * ("tabla_codec" for a WCD9310 2.x, "tabla1x_codec" for 1.x).
+  *
+- * Two links, the way msm8960.c joins the DSP and the codec:
++ * Three links, the way msm8960.c joins the DSP and the codec:
+  *   MultiMedia1 (front end, PCM device 0): msm-pcm-dsp, an ASM stream in
+- *     the DSP; routed to the back end by the routing mixer control
+- *     "SLIMBUS_0_RX Audio Mixer MultiMedia1" (off at boot);
++ *     the DSP each way; its playback goes to SLIMBUS_0_RX with the routing
++ *     mixer control "SLIMBUS_0_RX Audio Mixer MultiMedia1", its capture
++ *     comes from SLIMBUS_0_TX with "MultiMedia1 Mixer SLIM_0_TX" (both off
++ *     at boot);
+  *   SLIMBUS_0_RX (back end): the DSP's AFE port 0x4000, msm-dai-q6.16384, on
+- *     the codec's tabla_rx1, mono, 48 kHz.
++ *     the codec's tabla_rx1, mono, 48 kHz;
++ *   SLIMBUS_0_TX (back end): the DSP's AFE port 0x4001, msm-dai-q6.16385, on
++ *     the codec's tabla_tx1 (its ports SLIM TX7, and TX8 for a second
++ *     channel), 48 kHz, one channel or two: the card control
++ *     "SLIM_0_TX Channels" (One at boot), as msm8960.c has it.  With Two,
++ *     both SLIM TX7 MUX and SLIM TX8 MUX must name a decimator, or the
++ *     codec never starts its side of the channels.  This link is
++ *     optional: when msm-dai-q6.16385 has no driver bound the card is
++ *     registered without it (playback only), so the speaker never depends
++ *     on the capture side (q20_snd_tx_dai_bound()).
++ *
++ * The microphones [static: BB10's codec sequences for its handset and
++ * speakerphone microphone devices]: the handset microphone on AMIC4 with
++ * MIC BIAS2, the second one on AMIC3 with MIC BIAS3, both biases external
++ * (no internal bias resistor); BB10 takes them through decimators 3
++ * (ADC4) and 4 (ADC3).  So the widgets "Handset Mic" -> MIC BIAS2 External
++ * -> AMIC4 and "Second Mic" -> MIC BIAS3 External -> AMIC3.  A bias is on
++ * only while a capture stream runs and the codec's mixer controls (DEC3
++ * MUX, SLIM TX7 MUX, ...) connect its microphone to an open SLIM TX port;
++ * its voltage is BB10's (board-q20-audio.c, Q20_AU_TABLA_PDATA).  Which
++ * microphone sits where on the phone is not known from the software.
+  *
+  * The speaker [assumed]: codec LINEOUT2 and LINEOUT4 drive the external
+  * amplifier differentially, LINEOUT4 being RX5 inverted through the RX6 DSM
+@@ -36,14 +59,18 @@
+  * Gains: when the card is complete, every control whose name holds
+  * "Volume" or "Gain" is set to the lowest value it accepts, and each one is
+  * logged with its value.  Nothing raises a gain but a write from user space.
++ * That includes the capture gains: "DEC3 Volume" at its lowest is -84 dB,
++ * so a capture is near silent until user space sets it (84 is 0 dB).
+  *
+  * Codec master clock: "osr_clk" of msm-dai-q6.16384, the LPASS codec speaker
+  * OSR clock at 12.288 MHz, a clock object of board-q20-audio.c, switched on
+  * by the DAPM supply "MCLK" (as msm8960.c does) and off again after the
+  * stream.
+  *
+- * Not here: headset detection (the headset chip does it), microphones, the
+- * earpiece, voice (q20-voice-off.c), the PMIC, any GPIO.
++ * Not here: headset detection and the headset microphone (the headset chip
++ * does both), the earpiece, voice (q20-voice-off.c), the PMIC, any GPIO.
++ * The capture side switches no GPIO: BB10 switches none for its
++ * microphone paths either.
+  */
+ #define pr_fmt(fmt) "q20: snd: " fmt
+ 
+@@ -69,8 +96,13 @@
+ #include "../codecs/wcd9310.h"
+ 
+ #define Q20_SND_RX_CH		1	/* mono speaker */
++#define Q20_SND_TX_CH_MAX	2	/* handset and second microphone */
+ #define Q20_SND_MCLK_HZ		12288000	/* TABLA_EXT_CLK_RATE of msm8960.c */
+ 
++enum { Q20_SND_FE, Q20_SND_BE_RX, Q20_SND_BE_TX };
++
++static unsigned int q20_snd_tx_ch = 1;	/* "SLIM_0_TX Channels" */
++
+ static struct clk *q20_snd_mclk;
+ static DEFINE_MUTEX(q20_snd_mclk_lock);
+ static int q20_snd_mclk_users;
+@@ -234,6 +266,99 @@ static struct snd_soc_ops q20_snd_rx_ops = {
+ 	.shutdown = q20_snd_rx_shutdown,
+ };
+ 
++/* The microphones: see the top.  Paths only; nothing is powered without a capture stream. */
++static const struct snd_soc_dapm_widget q20_snd_mic_widgets[] = {
++	SND_SOC_DAPM_MIC("Handset Mic", NULL),
++	SND_SOC_DAPM_MIC("Second Mic", NULL),
++};
++
++static const struct snd_soc_dapm_route q20_snd_mic_map[] = {
++	{"AMIC4", NULL, "MIC BIAS2 External"},
++	{"MIC BIAS2 External", NULL, "Handset Mic"},
++	{"AMIC3", NULL, "MIC BIAS3 External"},
++	{"MIC BIAS3 External", NULL, "Second Mic"},
++};
++
++static int q20_snd_tx_init(struct snd_soc_pcm_runtime *rtd)
++{
++	struct snd_soc_dapm_context *dapm = &rtd->codec->dapm;
++
++	snd_soc_dapm_new_controls(dapm, q20_snd_mic_widgets, ARRAY_SIZE(q20_snd_mic_widgets));
++	snd_soc_dapm_add_routes(dapm, q20_snd_mic_map, ARRAY_SIZE(q20_snd_mic_map));
++	snd_soc_dapm_enable_pin(dapm, "Handset Mic");
++	snd_soc_dapm_enable_pin(dapm, "Second Mic");
++	snd_soc_dapm_sync(dapm);
++	return 0;
++}
++
++static int q20_snd_tx_fixup(struct snd_soc_pcm_runtime *rtd, struct snd_pcm_hw_params *params)
++{
++	struct snd_interval *rate = hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE);
++	struct snd_interval *channels = hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS);
++
++	rate->min = rate->max = 48000;
++	channels->min = channels->max = q20_snd_tx_ch;
++	return 0;
++}
++
++/*
++ * The codec's TX channels (its SLIM TX7, TX8, ...), given to the DSP's AFE
++ * port and back to the codec as the number in use, as msm8960_hw_params
++ * does for capture.
++ */
++static int q20_snd_tx_hw_params(struct snd_pcm_substream *substream, struct snd_pcm_hw_params *params)
++{
++	struct snd_soc_pcm_runtime *rtd = substream->private_data;
++	unsigned int rx_ch[SLIM_MAX_RX_PORTS], tx_ch[SLIM_MAX_TX_PORTS];
++	unsigned int rx_ch_cnt = 0, tx_ch_cnt = 0;
++	unsigned int n = params_channels(params);
++	int rc;
++
++	if (substream->stream != SNDRV_PCM_STREAM_CAPTURE)
++		return -EINVAL;
++	rc = snd_soc_dai_get_channel_map(rtd->codec_dai, &tx_ch_cnt, tx_ch, &rx_ch_cnt, rx_ch);
++	if (!rc && (n < 1 || n > Q20_SND_TX_CH_MAX || n > tx_ch_cnt))
++		rc = -EINVAL;
++	if (!rc)
++		rc = snd_soc_dai_set_channel_map(rtd->cpu_dai, n, tx_ch, 0, NULL);
++	if (!rc)
++		rc = snd_soc_dai_set_channel_map(rtd->codec_dai, n, tx_ch, 0, NULL);
++	pr_info("SLIMBUS_0_TX: %u channel(s), SLIMbus channels %u %u (second used with two): %d\n",
++		n, tx_ch_cnt > 0 ? tx_ch[0] : 0, tx_ch_cnt > 1 ? tx_ch[1] : 0, rc);
++	return rc;
++}
++
++static struct snd_soc_ops q20_snd_tx_ops = {
++	.hw_params = q20_snd_tx_hw_params,
++};
++
++static const char *const q20_snd_tx_ch_text[] = {"One", "Two"};
++static const struct soc_enum q20_snd_tx_ch_enum = SOC_ENUM_SINGLE_EXT(Q20_SND_TX_CH_MAX, q20_snd_tx_ch_text);
++
++static int q20_snd_tx_ch_get(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol)
++{
++	ucontrol->value.enumerated.item[0] = q20_snd_tx_ch - 1;
++	return 0;
++}
++
++/* Takes effect at the next capture stream's hw_params. */
++static int q20_snd_tx_ch_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol)
++{
++	unsigned int item = ucontrol->value.enumerated.item[0];
++
++	if (item >= Q20_SND_TX_CH_MAX)
++		return -EINVAL;
++	if (q20_snd_tx_ch == item + 1)
++		return 0;
++	q20_snd_tx_ch = item + 1;
++	pr_info("SLIMBUS_0_TX: %u channel(s) from the next capture stream\n", q20_snd_tx_ch);
++	return 1;
++}
++
++static const struct snd_kcontrol_new q20_snd_controls[] = {
++	SOC_ENUM_EXT("SLIM_0_TX Channels", q20_snd_tx_ch_enum, q20_snd_tx_ch_get, q20_snd_tx_ch_put),
++};
++
+ static struct snd_soc_dai_link q20_snd_links[] = {
+ 	{
+ 		.name = "Q20 Media1",
+@@ -262,6 +387,19 @@ static struct snd_soc_dai_link q20_snd_links[] = {
+ 		.ops = &q20_snd_rx_ops,
+ 		.ignore_pmdown_time = 1,
+ 	},
++	{
++		.name = LPASS_BE_SLIMBUS_0_TX,
++		.stream_name = "Slimbus Capture",
++		.cpu_dai_name = "msm-dai-q6.16385",
++		.platform_name = "msm-pcm-routing",
++		.codec_name = "tabla_codec",		/* replaced by the platform data */
++		.codec_dai_name = "tabla_tx1",
++		.no_pcm = 1,
++		.be_id = MSM_BACKEND_DAI_SLIMBUS_0_TX,
++		.init = q20_snd_tx_init,
++		.be_hw_params_fixup = q20_snd_tx_fixup,
++		.ops = &q20_snd_tx_ops,
++	},
+ };
+ 
+ static bool q20_snd_is_gain(const char *name)
+@@ -324,23 +462,48 @@ static struct snd_soc_card q20_snd_card = {
+ 	.name = "q20-classic-snd",
+ 	.dai_link = q20_snd_links,
+ 	.num_links = ARRAY_SIZE(q20_snd_links),
++	.controls = q20_snd_controls,
++	.num_controls = ARRAY_SIZE(q20_snd_controls),
+ 	.late_probe = q20_snd_gains_down,
+ };
+ 
++/*
++ * The capture back end's DAI: the board registers msm-dai-q6.16385 before
++ * the card's device, and the driver registers the DAI at its probe, so a
++ * device with a driver bound has its DAI.  Without it the card leaves out
++ * the SLIMBUS_0_TX link (the last one): a missing DAI would otherwise keep
++ * the whole card, and the speaker with it, from completing.
++ */
++static bool q20_snd_tx_dai_bound(void)
++{
++	struct device *dev = bus_find_device_by_name(&platform_bus_type, NULL, "msm-dai-q6.16385");
++	bool bound = dev && dev->driver;
++
++	if (dev)
++		put_device(dev);
++	return bound;
++}
++
+ static int __devinit q20_snd_probe(struct platform_device *pdev)
+ {
+ 	const char *codec = pdev->dev.platform_data;
++	bool tx;
+ 	int rc;
+ 
+ 	if (!codec || (strcmp(codec, "tabla_codec") && strcmp(codec, "tabla1x_codec"))) {
+ 		dev_err(&pdev->dev, "no WCD9310 codec name given\n");
+ 		return -EINVAL;
+ 	}
+-	q20_snd_links[1].codec_name = codec;
++	q20_snd_links[Q20_SND_BE_RX].codec_name = codec;
++	q20_snd_links[Q20_SND_BE_TX].codec_name = codec;
++	BUILD_BUG_ON(Q20_SND_BE_TX != ARRAY_SIZE(q20_snd_links) - 1);
++	tx = q20_snd_tx_dai_bound();
++	q20_snd_card.num_links = tx ? ARRAY_SIZE(q20_snd_links) : Q20_SND_BE_TX;
+ 	q20_snd_card.dev = &pdev->dev;
+ 	rc = snd_soc_register_card(&q20_snd_card);
+-	dev_info(&pdev->dev, "card registered for %s: %d (it completes when the codec, the DSP's DAIs and the PCM platforms are there)\n",
+-		 codec, rc);
++	dev_info(&pdev->dev, "card registered for %s, %s: %d (it completes when the codec, the DSP's DAIs and the PCM platforms are there)\n",
++		 codec, tx ? "playback and capture" :
++		 "playback only (msm-dai-q6.16385 not bound: no capture back end)", rc);
+ 	return rc;
+ }
+ 
+@@ -370,5 +533,5 @@ static int __init q20_snd_init(void)
+ }
+ module_init(q20_snd_init);
+ 
+-MODULE_DESCRIPTION("BlackBerry Classic speaker card through the audio DSP (test)");
++MODULE_DESCRIPTION("BlackBerry Classic speaker and microphone card through the audio DSP (test)");
+ MODULE_LICENSE("GPL v2");

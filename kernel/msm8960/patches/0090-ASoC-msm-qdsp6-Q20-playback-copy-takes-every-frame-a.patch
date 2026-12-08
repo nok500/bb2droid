@@ -1,0 +1,338 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ASoC: msm: qdsp6: Q20: playback copy takes every frame and
+ the pointer counts what was played
+
+On the phone every 48 kHz tone of the test tool stopped with an underrun
+after exactly 11520 frames (three 3840-frame buffers), in stereo and in
+mono, while 16 kHz tones played to the end.  The tool writes 1024
+frames per call to a stream of 960-frame periods.
+
+ALSA hands the copy callback as many frames as are free, up to the end
+of the ring, not one period at a time.  msm_pcm_playback_copy() copied
+at most one DSP buffer (one period) of them, dropped the rest and
+returned success, so ALSA counted them as written.  Before the start
+every buffer was counted as a full period whatever it held, and every
+write-done moved the pointer by a full period.  The pointer ran ahead
+of the data until it passed the application pointer: an underrun at a
+point fixed by the period and write sizes.  A model of the driver and
+the tool's write pattern gives exactly 11520 frames at 48 kHz and no
+underrun at 16 kHz (where frames were lost instead).  Writes of whole
+periods, as the Android audio HAL does them, did not show it.
+
+For the Classic's card (CONFIG_Q20_AUDIO_PLAY), on the copy path only:
+ - the copy callback takes every frame it is given, over as many DSP
+   buffers as needed;
+ - before the start it fills whole buffers (one stays open), so the start
+   threshold is reached with full buffers as before.  At the DSP's RUN
+   acknowledgement they go to the DSP with their lengths, the open one
+   too;
+ - after the start each piece (at most a period) goes to the DSP at once
+   with its length;
+ - a write-done moves the pointer by the length of the buffer it reports
+   (its token is the buffer index), modulo the ring;
+ - between the start trigger and the RUN acknowledgement a copy waits,
+   so the buffers reach the DSP in the order they were filled.  The base
+   driver could leave a buffer unwritten if a copy came in between;
+ - a copy that finds no buffer within 5 s returns an error instead of
+   pretending success.
+
+The mmap path and capture are unchanged.  Without the option the file
+is unchanged.
+---
+ sound/soc/msm/msm-pcm-q6.c | 201 +++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 201 insertions(+)
+
+diff --git a/sound/soc/msm/msm-pcm-q6.c b/sound/soc/msm/msm-pcm-q6.c
+index 03a6faf..39ce0ff 100644
+--- a/sound/soc/msm/msm-pcm-q6.c
++++ b/sound/soc/msm/msm-pcm-q6.c
+@@ -47,6 +47,51 @@ struct snd_msm {
+ #define CAPTURE_MAX_NUM_PERIODS  16
+ #define CAPTURE_MAX_PERIOD_SIZE  4096
+ #define CAPTURE_MIN_PERIOD_SIZE  320
++
++#ifdef CONFIG_Q20_AUDIO_PLAY
++/*
++ * BlackBerry Classic (q20_audio=play), playback through the copy callback:
++ * ALSA hands the copy callback any number of frames, up to what is free in
++ * the ring and up to its end, not one period at a time.  The base driver
++ * copied at most one DSP buffer (one period) of them and dropped the rest
++ * while ALSA counted them as written, and before the start it counted
++ * every buffer as a full period whatever it held; each write-done then
++ * moved the pointer by a full period.  With 1024-frame writes and a
++ * 960-frame period (48 kHz, 20 ms) the pointer ran ahead of the data and
++ * ALSA stopped the stream with an underrun after exactly 11520 frames,
++ * every time; at 16 kHz (320-frame periods) the same writes played, with
++ * frames lost.  Here, for this card:
++ *  - the copy callback takes every frame it is given, over as many DSP
++ *    buffers as that needs;
++ *  - before the start the buffers are filled whole (one stays open), so
++ *    the start threshold is reached with full buffers, as before; at the
++ *    DSP's RUN acknowledgement they go to the DSP with their lengths, the
++ *    open one too;
++ *  - after the start each piece (at most a period) goes to the DSP at once
++ *    with its length;
++ *  - a write-done moves the pointer by the length of the buffer it reports
++ *    (its token is the buffer index), modulo the ring;
++ *  - between the start trigger and the RUN acknowledgement a copy waits,
++ *    so the buffers reach the DSP in the order they were filled.
++ * The mmap path is unchanged (whole periods).
++ */
++#define Q20_PCM 1
++struct q20_pcm {
++	struct msm_audio a;		/* first: kfree(prtd) frees all of it */
++	u32 len[PLAYBACK_MAX_NUM_PERIODS];	/* bytes given to the DSP per buffer */
++	u8 need[PLAYBACK_MAX_NUM_PERIODS];	/* full before the start, in order */
++	int nneed;
++	char *open;			/* being filled before the start */
++	u32 open_idx;
++	u32 open_size;
++	u32 open_fill;
++	atomic_t starting;		/* start trigger sent, RUN not acknowledged */
++};
++#define q20_pcm(prtd) container_of(prtd, struct q20_pcm, a)
++#else
++#define Q20_PCM 0
++#endif
++
+ static struct snd_pcm_hardware msm_pcm_hardware_capture = {
+ 	.info =                 (SNDRV_PCM_INFO_MMAP |
+ 				SNDRV_PCM_INFO_BLOCK_TRANSFER |
+@@ -121,6 +166,47 @@ static void msm_pcm_route_event_handler(enum msm_pcm_routing_event event,
+ 	}
+ }
+ 
++#if Q20_PCM
++/*
++ * RUN acknowledged (playback through the copy callback): the buffers filled
++ * before the start go to the DSP in the order they were filled, each with
++ * its length, then the open one with what it holds (silence if nothing).
++ * The copy callback waits meanwhile (q20_pcm.starting).
++ */
++static void q20_pcm_run(struct msm_audio *prtd)
++{
++	struct q20_pcm *q = q20_pcm(prtd);
++	int i;
++
++	for (i = 0; i < q->nneed; i++)
++		q6asm_write_nolock(prtd->audio_client, q->len[q->need[i]],
++				   0, 0, NO_TIMESTAMP);
++	q->nneed = 0;
++	atomic_set(&prtd->out_needed, 0);
++	if (q->open) {
++		if (!q->open_fill) {
++			memset(q->open, 0, q->open_size);
++			q->open_fill = q->open_size;
++		}
++		q->len[q->open_idx] = q->open_fill;
++		q6asm_write_nolock(prtd->audio_client, q->open_fill,
++				   0, 0, NO_TIMESTAMP);
++		q->open = NULL;
++	}
++}
++
++/* A write-done: the length that buffer held (whole periods for mmap). */
++static u32 q20_pcm_done_len(struct msm_audio *prtd, uint32_t token)
++{
++	struct q20_pcm *q = q20_pcm(prtd);
++
++	if (prtd->mmap_flag || token >= PLAYBACK_MAX_NUM_PERIODS ||
++	    !q->len[token])
++		return prtd->pcm_count;
++	return q->len[token];
++}
++#endif
++
+ static void event_handler(uint32_t opcode,
+ 		uint32_t token, uint32_t *payload, void *priv)
+ {
+@@ -136,7 +222,13 @@ static void event_handler(uint32_t opcode,
+ 	case ASM_DATA_EVENT_WRITE_DONE: {
+ 		pr_debug("ASM_DATA_EVENT_WRITE_DONE\n");
+ 		pr_debug("Buffer Consumed = 0x%08x\n", *ptrmem);
++#if Q20_PCM
++		prtd->pcm_irq_pos += q20_pcm_done_len(prtd, token);
++		if (prtd->pcm_size && prtd->pcm_irq_pos >= prtd->pcm_size)
++			prtd->pcm_irq_pos -= prtd->pcm_size;
++#else
+ 		prtd->pcm_irq_pos += prtd->pcm_count;
++#endif
+ 		if (atomic_read(&prtd->start))
+ 			snd_pcm_period_elapsed(substream);
+ 		atomic_inc(&prtd->out_count);
+@@ -213,6 +305,9 @@ static void event_handler(uint32_t opcode,
+ 					prtd->pcm_count,
+ 					0, 0, NO_TIMESTAMP);
+ 			} else {
++#if Q20_PCM
++				q20_pcm_run(prtd);
++#else
+ 				while (atomic_read(&prtd->out_needed)) {
+ 					pr_debug("%s:writing %d bytes"
+ 						 " of buffer to dsp\n",
+@@ -224,8 +319,13 @@ static void event_handler(uint32_t opcode,
+ 					atomic_dec(&prtd->out_needed);
+ 					wake_up(&the_locks.write_wait);
+ 				};
++#endif
+ 			}
+ 			atomic_set(&prtd->start, 1);
++#if Q20_PCM
++			atomic_set(&q20_pcm(prtd)->starting, 0);
++			wake_up(&the_locks.write_wait);
++#endif
+ 			break;
+ 		default:
+ 			break;
+@@ -318,11 +418,19 @@ static int msm_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
+ 	case SNDRV_PCM_TRIGGER_RESUME:
+ 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+ 		pr_debug("%s: Trigger start\n", __func__);
++#if Q20_PCM
++		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++			atomic_set(&q20_pcm(prtd)->starting, 1);
++#endif
+ 		q6asm_run_nowait(prtd->audio_client, 0, 0, 0);
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_STOP:
+ 		pr_debug("SNDRV_PCM_TRIGGER_STOP\n");
+ 		atomic_set(&prtd->start, 0);
++#if Q20_PCM
++		atomic_set(&q20_pcm(prtd)->starting, 0);
++		wake_up(&the_locks.write_wait);
++#endif
+ 		if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
+ 			break;
+ 		prtd->cmd_ack = 0;
+@@ -333,6 +441,10 @@ static int msm_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
+ 		pr_debug("SNDRV_PCM_TRIGGER_PAUSE\n");
+ 		q6asm_cmd_nowait(prtd->audio_client, CMD_PAUSE);
+ 		atomic_set(&prtd->start, 0);
++#if Q20_PCM
++		atomic_set(&q20_pcm(prtd)->starting, 0);
++		wake_up(&the_locks.write_wait);
++#endif
+ 		break;
+ 	default:
+ 		ret = -EINVAL;
+@@ -350,7 +462,11 @@ static int msm_pcm_open(struct snd_pcm_substream *substream)
+ 	int ret = 0;
+ 
+ 	pr_debug("%s\n", __func__);
++#if Q20_PCM
++	prtd = kzalloc(sizeof(struct q20_pcm), GFP_KERNEL);
++#else
+ 	prtd = kzalloc(sizeof(struct msm_audio), GFP_KERNEL);
++#endif
+ 	if (prtd == NULL) {
+ 		pr_err("Failed to allocate memory for msm_audio\n");
+ 		return -ENOMEM;
+@@ -441,6 +557,7 @@ static int msm_pcm_open(struct snd_pcm_substream *substream)
+ 	return 0;
+ }
+ 
++#if !Q20_PCM
+ static int msm_pcm_playback_copy(struct snd_pcm_substream *substream, int a,
+ 	snd_pcm_uframes_t hwoff, void __user *buf, snd_pcm_uframes_t frames)
+ {
+@@ -502,6 +619,86 @@ static int msm_pcm_playback_copy(struct snd_pcm_substream *substream, int a,
+ fail:
+ 	return  ret;
+ }
++#endif
++
++#if Q20_PCM
++/* The copy callback for this card (see the top): every frame given, over as many DSP buffers as needed. */
++static noinline int q20_pcm_playback_copy(struct snd_pcm_substream *substream,
++					  void __user *buf,
++					  snd_pcm_uframes_t frames)
++{
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	struct msm_audio *prtd = runtime->private_data;
++	struct q20_pcm *q = q20_pcm(prtd);
++	char __user *src = buf;
++	int fbytes = frames_to_bytes(runtime, frames);
++	uint32_t idx = 0, size = 0;
++	char *data;
++	int xfer, ret;
++
++	while (fbytes > 0) {
++		/* Started but not acknowledged: the buffers filled before go first. */
++		if (atomic_read(&q->starting) && !atomic_read(&prtd->start) &&
++		    !wait_event_timeout(the_locks.write_wait,
++					atomic_read(&prtd->start) ||
++					!atomic_read(&q->starting), 5 * HZ)) {
++			pr_err("%s: the DSP did not acknowledge RUN in 5 s\n", __func__);
++			return -EIO;
++		}
++		if (!atomic_read(&prtd->start) && q->open) {
++			xfer = min_t(int, fbytes, q->open_size - q->open_fill);
++			if (copy_from_user(q->open + q->open_fill, src, xfer))
++				return -EFAULT;
++			q->open_fill += xfer;
++			src += xfer;
++			fbytes -= xfer;
++			if (q->open_fill == q->open_size) {
++				q->len[q->open_idx] = q->open_fill;
++				q->need[q->nneed++] = q->open_idx;
++				atomic_inc(&prtd->out_needed);
++				q->open = NULL;
++			}
++			continue;
++		}
++		if (!wait_event_timeout(the_locks.write_wait,
++					atomic_read(&prtd->out_count), 5 * HZ)) {
++			pr_err("%s: no buffer back from the DSP in 5 s\n", __func__);
++			return -EIO;
++		}
++		data = q6asm_is_cpu_buf_avail(IN, prtd->audio_client, &size, &idx);
++		if (!data || !size || idx >= PLAYBACK_MAX_NUM_PERIODS ||
++		    q->nneed >= PLAYBACK_MAX_NUM_PERIODS) {
++			pr_err("%s: no free DSP buffer (index %u, %u bytes)\n",
++			       __func__, idx, size);
++			return -EIO;
++		}
++		atomic_dec(&prtd->out_count);
++		if (!atomic_read(&prtd->start)) {
++			q->open = data;
++			q->open_idx = idx;
++			q->open_size = size;
++			q->open_fill = 0;
++			continue;
++		}
++		xfer = min_t(int, fbytes, size);
++		ret = 0;
++		if (copy_from_user(data, src, xfer)) {
++			/* The buffer is taken: it goes out as silence, so the order holds. */
++			memset(data, 0, size);
++			xfer = size;
++			ret = -EFAULT;
++		}
++		q->len[idx] = xfer;
++		if (q6asm_write(prtd->audio_client, xfer, 0, 0, NO_TIMESTAMP) < 0)
++			return -EFAULT;
++		if (ret)
++			return ret;
++		src += xfer;
++		fbytes -= xfer;
++	}
++	return 0;
++}
++#endif
+ 
+ static int msm_pcm_playback_close(struct snd_pcm_substream *substream)
+ {
+@@ -634,7 +831,11 @@ static int msm_pcm_copy(struct snd_pcm_substream *substream, int a,
+ 	int ret = 0;
+ 
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++#if Q20_PCM
++		ret = q20_pcm_playback_copy(substream, buf, frames);
++#else
+ 		ret = msm_pcm_playback_copy(substream, a, hwoff, buf, frames);
++#endif
+ 	else if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+ 		ret = msm_pcm_capture_copy(substream, a, hwoff, buf, frames);
+ 	return ret;

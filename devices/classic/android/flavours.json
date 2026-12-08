@@ -9,6 +9,8 @@
       "release_kernel": true,
       "build_record": "required",
       "fixed_switches": {
+        "Q20_AUDIO_HAL": "stub",
+        "Q20_CAMERA_HAL": "none",
         "Q20_FIRMWARE_IN_IMAGE": "false"
       },
       "image_properties": {

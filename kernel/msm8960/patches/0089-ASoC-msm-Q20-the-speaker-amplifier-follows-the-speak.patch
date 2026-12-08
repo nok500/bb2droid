@@ -1,0 +1,437 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ASoC: msm: Q20: the speaker amplifier follows the speaker
+ path (DAPM)
+
+The speaker amplifier of the BlackBerry Classic is enabled by PM GPIO 18,
+active high (named on the command line as q20_audio_amp=pm:18).  Until
+now only the test switch /sys/kernel/q20_audio/amp drove it, by hand and
+for amp_ms; switched on while the codec output was live, it popped.  The
+Android audio HAL must be able to play with mixer controls alone.
+
+The card now keeps the amplifier's state the way msm8960.c does for its
+external speaker amplifiers:
+ - the two speaker widgets ("Ext Spk Pos" after LINEOUT2, "Ext Spk Neg"
+   after LINEOUT4) get an event.  DAPM powers speakers after the PAs
+   and down before them, so POST_PMU comes after the LINEOUT PAs are up
+   and PRE_PMD before they go down;
+ - the SLIMBUS_0_RX back end's prepare and shutdown say whether a stream
+   runs; shutdown (the stream's close) comes before the back end's DAPM
+   stop;
+ - the amplifier is on while both widgets are up and a stream runs, off
+   as soon as either goes, and when the card is removed.
+
+board-q20-audio.c drives the pin as before, through q20_au_amp_drive()
+and q20_au_pm_write() alone (output value of bank 1 of that PM GPIO),
+and only while the pin still reads as a GPIO output.  When the widgets
+have just come up it first waits amp_delay_ms (default 50, the time
+msm8960.c gives a single-ended amplifier; /sys/kernel/q20_audio/
+amp_delay_ms, 0-200, for listening tests), and 4 ms after every switch,
+as msm8960.c does.  The test switch stays: "on" adds a hold for amp_ms,
+"off" switches off at once whatever holds it.  A reboot or power-off
+switches the amplifier off (reboot notifier).  One line per switch, rate
+limited (20 per 10 s).
+
+Without q20_audio_amp= nothing is switched, as before.  Test
+configuration only (CONFIG_Q20_AUDIO_PLAY).
+---
+ arch/arm/mach-msm/board-q20-audio.c        | 139 +++++++++++++++++++++++++----
+ arch/arm/mach-msm/include/mach/q20_audio.h |  10 +++
+ sound/soc/msm/q20-classic.c                |  77 ++++++++++++++--
+ 3 files changed, 203 insertions(+), 23 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-audio.c b/arch/arm/mach-msm/board-q20-audio.c
+index a3e3705..1228bbb 100644
+--- a/arch/arm/mach-msm/board-q20-audio.c
++++ b/arch/arm/mach-msm/board-q20-audio.c
+@@ -153,6 +153,15 @@
+  * GPIO through q20_au_pm_write().  With the pin given, play drives it to
+  * "off" at start if it was found "on".
+  *
++ * With the pin given the card also drives it, which is the normal way
++ * (q20_audio_amp_dapm(), called by sound/soc/msm/q20-classic.c): on once
++ * both speaker widgets are powered (after the LINEOUT2/4 PAs, and after a
++ * settle time of amp_delay_ms, default 50) while a stream runs through the
++ * SLIMBUS_0_RX back end, off (then 4 ms) as soon as either widget goes down
++ * (before the PAs do) or the stream closes.  The sysfs switch stays for
++ * tests: "on" adds a hold for amp_ms, "off" switches off at once whatever
++ * holds it.  A reboot or power-off switches it off.
++ *
+  * No RPM request is made: the base tree's audio drivers make none, and the
+  * one RPM clock under PLL4 (PXO) runs whenever the CPU does.
+  */
+@@ -177,6 +186,9 @@
+ #include <linux/mutex.h>
+ #include <linux/jiffies.h>
+ #include <linux/kernel_stat.h>
++#include <linux/ratelimit.h>
++#include <linux/reboot.h>
++#include <linux/notifier.h>
+ 
+ #include <asm/div64.h>
+ #include <asm/mach-types.h>
+@@ -1185,11 +1197,16 @@ static int __init q20_au_dsp(void)
+ 
+ static DEFINE_MUTEX(q20_au_amp_lock);
+ static bool q20_au_amp_on;
++static bool q20_au_amp_user;		/* held on by the sysfs switch, for amp_ms */
++static bool q20_au_amp_card;		/* held on by the card: speaker path up, stream running */
+ static bool q20_au_card;		/* the card's devices are registered */
+ static unsigned int q20_au_amp_ms = 1000;
++static unsigned int q20_au_amp_delay_ms = 50;	/* after the PAs, before the card's "on" */
+ static int q20_au_amp_count;
++static unsigned int q20_au_amp_card_count;
+ static void q20_au_amp_timeout(struct work_struct *w);
+ static DECLARE_DELAYED_WORK(q20_au_amp_work, q20_au_amp_timeout);
++static DEFINE_RATELIMIT_STATE(q20_au_amp_rs, 10 * HZ, 20);
+ 
+ static const char *q20_au_amp_name(char *buf, size_t n)
+ {
+@@ -1205,7 +1222,7 @@ static const char *q20_au_amp_name(char *buf, size_t n)
+  * A PM GPIO's bank 1 is read through a bank select (a write of that PM
+  * GPIO's register, allowed by q20_au_pm_write() for the amplifier only).
+  */
+-static int q20_au_amp_check(int *level)
++static noinline int q20_au_amp_check(int *level)
+ {
+ 	u32 cfg;
+ 	u8 b1;
+@@ -1260,25 +1277,86 @@ static void q20_au_amp_set(int on, const char *why)
+ 	int rc = q20_au_amp_drive(on);
+ 
+ 	q20_au_amp_on = on && !rc;
+-	pr_info("q20: audio: amplifier %s (%s) %s: %d\n", q20_au_amp_name(buf, sizeof(buf)),
+-		on ? "on" : "off", why, rc);
++	if (__ratelimit(&q20_au_amp_rs))
++		pr_info("q20: audio: amplifier %s (%s) %s: %d\n", q20_au_amp_name(buf, sizeof(buf)),
++			on ? "on" : "off", why, rc);
++}
++
++/* The pin follows the holds: on while the sysfs switch or the card holds it (q20_au_amp_lock held). */
++static void q20_au_amp_apply(const char *why)
++{
++	bool want = q20_au_amp_user || q20_au_amp_card;
++
++	if (want != q20_au_amp_on)
++		q20_au_amp_set(want, why);
+ }
+ 
+ static void q20_au_amp_timeout(struct work_struct *w)
+ {
+ 	mutex_lock(&q20_au_amp_lock);
++	q20_au_amp_user = false;
++	q20_au_amp_apply("after amp_ms");
++	mutex_unlock(&q20_au_amp_lock);
++}
++
++/*
++ * The card's hold (sound/soc/msm/q20-classic.c): on = both speaker widgets
++ * are powered and a stream runs through the SLIMBUS_0_RX back end; settle =
++ * the widgets have just come up, so the LINEOUT PAs get amp_delay_ms to
++ * settle first (msm8960.c waits 50 ms before a single-ended amplifier).  As
++ * in msm8960.c, 4 ms after the amplifier switches.  Process context (it
++ * sleeps).  Nothing without a pin, nothing unless the pin is still a GPIO
++ * output (q20_au_amp_check()); the write is q20_au_amp_drive()'s alone.
++ */
++int q20_audio_amp_dapm(bool on, bool settle)
++{
++	int level, rc = 0;
++
++	mutex_lock(&q20_au_amp_lock);
++	if (q20_au_amp_pin.type == Q20_AMP_UNSET || on == q20_au_amp_card)
++		goto out;
++	if (on) {
++		rc = q20_au_amp_check(&level);
++		if (rc)
++			goto out;
++		if (settle && q20_au_amp_delay_ms)
++			msleep(q20_au_amp_delay_ms);
++		q20_au_amp_card_count++;
++	}
++	q20_au_amp_card = on;
++	q20_au_amp_apply(on ? "by the card: speaker path up, stream running" :
++			 "by the card: speaker path going down or stream closed");
++	usleep_range(4000, 5000);
++out:
++	mutex_unlock(&q20_au_amp_lock);
++	return rc;
++}
++
++/* Reboot and power-off: off, whatever holds it. */
++static int q20_au_amp_reboot(struct notifier_block *nb, unsigned long code, void *unused)
++{
++	mutex_lock(&q20_au_amp_lock);
++	cancel_delayed_work(&q20_au_amp_work);
++	q20_au_amp_user = false;
++	q20_au_amp_card = false;
+ 	if (q20_au_amp_on)
+-		q20_au_amp_set(0, "after amp_ms");
++		q20_au_amp_set(0, "at reboot or power-off");
+ 	mutex_unlock(&q20_au_amp_lock);
++	return NOTIFY_DONE;
+ }
+ 
++static struct notifier_block q20_au_amp_reboot_nb = {
++	.notifier_call = q20_au_amp_reboot,
++};
++
+ static ssize_t q20_au_amp_show(struct kobject *k, struct kobj_attribute *a, char *b)
+ {
+ 	char buf[24];
+ 
+-	return scnprintf(b, PAGE_SIZE, "%s pin=%s amp_ms=%u switched_on=%d codec_clock_cycles=%d card=%d\n",
++	return scnprintf(b, PAGE_SIZE, "%s pin=%s amp_ms=%u switched_on=%d codec_clock_cycles=%d card=%d held_by_card=%d card_switched_on=%u amp_delay_ms=%u\n",
+ 			 q20_au_amp_on ? "on" : "off", q20_au_amp_name(buf, sizeof(buf)),
+-			 q20_au_amp_ms, q20_au_amp_count, q20_au_osr_cycles, q20_au_card);
++			 q20_au_amp_ms, q20_au_amp_count, q20_au_osr_cycles, q20_au_card,
++			 q20_au_amp_card, q20_au_amp_card_count, q20_au_amp_delay_ms);
+ }
+ 
+ static ssize_t q20_au_amp_store(struct kobject *k, struct kobj_attribute *a, const char *b, size_t n)
+@@ -1287,8 +1365,11 @@ static ssize_t q20_au_amp_store(struct kobject *k, struct kobj_attribute *a, con
+ 
+ 	mutex_lock(&q20_au_amp_lock);
+ 	if (sysfs_streq(b, "off") || sysfs_streq(b, "0")) {
++		/* Off at once, the card's hold too (it comes back with the next stream or path change). */
+ 		cancel_delayed_work(&q20_au_amp_work);
+-		if (q20_au_amp_pin.type != Q20_AMP_UNSET)
++		q20_au_amp_user = false;
++		q20_au_amp_card = false;
++		if (q20_au_amp_pin.type != Q20_AMP_UNSET && q20_au_amp_on)
+ 			q20_au_amp_set(0, "by request");
+ 		goto out;
+ 	}
+@@ -1310,11 +1391,15 @@ static ssize_t q20_au_amp_store(struct kobject *k, struct kobj_attribute *a, con
+ 	if (rc)
+ 		goto out;
+ 	q20_au_amp_count++;
+-	q20_au_amp_set(1, "by request");
+-	if (q20_au_amp_on)
++	q20_au_amp_user = true;
++	q20_au_amp_apply("by request");
++	if (q20_au_amp_on) {
++		cancel_delayed_work(&q20_au_amp_work);
+ 		schedule_delayed_work(&q20_au_amp_work, msecs_to_jiffies(q20_au_amp_ms));
+-	else
++	} else {
++		q20_au_amp_user = false;
+ 		rc = -EIO;
++	}
+ out:
+ 	mutex_unlock(&q20_au_amp_lock);
+ 	return rc ? rc : n;
+@@ -1335,9 +1420,30 @@ static ssize_t q20_au_amp_ms_store(struct kobject *k, struct kobj_attribute *a,
+ 	return n;
+ }
+ 
++static ssize_t q20_au_amp_delay_show(struct kobject *k, struct kobj_attribute *a, char *b)
++{
++	return scnprintf(b, PAGE_SIZE, "%u\n", q20_au_amp_delay_ms);
++}
++
++/* The settle time before the card's "on", 0 to 200 ms, for listening tests. */
++static ssize_t q20_au_amp_delay_store(struct kobject *k, struct kobj_attribute *a, const char *b, size_t n)
++{
++	unsigned int ms;
++
++	if (kstrtouint(b, 10, &ms) || ms > 200)
++		return -EINVAL;
++	mutex_lock(&q20_au_amp_lock);
++	q20_au_amp_delay_ms = ms;
++	mutex_unlock(&q20_au_amp_lock);
++	return n;
++}
++
+ static struct kobj_attribute q20_au_amp_attr = __ATTR(amp, 0600, q20_au_amp_show, q20_au_amp_store);
+ static struct kobj_attribute q20_au_amp_ms_attr = __ATTR(amp_ms, 0600, q20_au_amp_ms_show, q20_au_amp_ms_store);
+-static struct attribute *q20_au_attrs[] = { &q20_au_amp_attr.attr, &q20_au_amp_ms_attr.attr, NULL };
++static struct kobj_attribute q20_au_amp_delay_attr = __ATTR(amp_delay_ms, 0600, q20_au_amp_delay_show,
++							    q20_au_amp_delay_store);
++static struct attribute *q20_au_attrs[] = { &q20_au_amp_attr.attr, &q20_au_amp_ms_attr.attr,
++					    &q20_au_amp_delay_attr.attr, NULL };
+ static struct attribute_group q20_au_attr_group = { .attrs = q20_au_attrs };
+ 
+ /* With the pin given: found "on" is driven "off" before anything else (off at boot). */
+@@ -1350,17 +1456,20 @@ static void __init q20_au_amp_init(void)
+ 	if (!kobj || sysfs_create_group(kobj, &q20_au_attr_group))
+ 		pr_err("q20: audio: /sys/kernel/q20_audio not created: no amplifier switch\n");
+ 	if (q20_au_amp_pin.type == Q20_AMP_UNSET) {
+-		pr_info("q20: audio: amplifier pin unset [parameter q20_audio_amp=]: the switch refuses\n");
++		pr_info("q20: audio: amplifier pin unset [parameter q20_audio_amp=]: the switch refuses and the card does not switch it\n");
+ 		return;
+ 	}
+ 	mutex_lock(&q20_au_amp_lock);
+ 	if (!q20_au_amp_check(&level)) {
+-		pr_info("q20: audio: amplifier %s found %s\n", q20_au_amp_name(buf, sizeof(buf)),
+-			level != q20_au_amp_pin.low ? "on" : "off");
++		pr_info("q20: audio: amplifier %s found %s; the card switches it with the speaker path (amp_delay_ms %u)\n",
++			q20_au_amp_name(buf, sizeof(buf)), level != q20_au_amp_pin.low ? "on" : "off",
++			q20_au_amp_delay_ms);
+ 		if (level != q20_au_amp_pin.low)
+ 			q20_au_amp_set(0, "at start");
+ 	}
+ 	mutex_unlock(&q20_au_amp_lock);
++	if (register_reboot_notifier(&q20_au_amp_reboot_nb))
++		pr_err("q20: audio: amplifier: no reboot notifier: it is not switched off at reboot\n");
+ }
+ 
+ /* ---- the sound card's devices ------------------------------------------------------ */
+@@ -1564,7 +1673,7 @@ static int __init q20_au_init(void)
+ 	if (q20_au_mode == Q20_AU_PLAY) {
+ 		if (sb)
+ 			q20_au_play_devices(sb);
+-		pr_info("q20: audio: done (q20_audio=play): the amplifier stays off until /sys/kernel/q20_audio/amp is written\n");
++		pr_info("q20: audio: done (q20_audio=play): the amplifier follows the speaker path when q20_audio_amp= names its pin; /sys/kernel/q20_audio/amp for tests\n");
+ 		return 0;
+ 	}
+ #endif
+diff --git a/arch/arm/mach-msm/include/mach/q20_audio.h b/arch/arm/mach-msm/include/mach/q20_audio.h
+index 728652e..453d07a 100644
+--- a/arch/arm/mach-msm/include/mach/q20_audio.h
++++ b/arch/arm/mach-msm/include/mach/q20_audio.h
+@@ -64,6 +64,16 @@ extern bool msm_slim_q20_adopt_sat;
+ extern bool msm_slim_q20_sat_cap;
+ 
+ /*
++ * board-q20-audio.c (CONFIG_Q20_AUDIO_PLAY), for the card of
++ * sound/soc/msm/q20-classic.c: the card's hold on the speaker amplifier.
++ * on = both speaker widgets are powered and a stream runs through the
++ * SLIMBUS_0_RX back end; settle = the widgets have just come up (the PAs get
++ * amp_delay_ms first).  Process context.  Does nothing unless
++ * q20_audio_amp= names the pin.
++ */
++int q20_audio_amp_dapm(bool on, bool settle);
++
++/*
+  * apr_tal_q20.c (CONFIG_Q20_AUDIO_PLAY): adopt the shared-memory channel
+  * "apr_audio_svc" that BB10 left open to the audio DSP, and log its state.
+  */
+diff --git a/sound/soc/msm/q20-classic.c b/sound/soc/msm/q20-classic.c
+index 6963a74..70294d1 100644
+--- a/sound/soc/msm/q20-classic.c
++++ b/sound/soc/msm/q20-classic.c
+@@ -21,10 +21,17 @@
+  * amplifier differentially, LINEOUT4 being RX5 inverted through the RX6 DSM
+  * mux (the research's reading of the stock codec sequence; the reference
+  * board-8960 wiring "Ext Spk Top Pos/Neg" of the Sony msm8960.c).  So the
+- * widgets "Ext Spk Pos" <- LINEOUT2 and "Ext Spk Neg" <- LINEOUT4.  They
+- * have no event: the amplifier is NOT switched by this card.  It has its own
+- * switch in board-q20-audio.c, off at boot, which refuses until its pin is
+- * known.
++ * widgets "Ext Spk Pos" <- LINEOUT2 and "Ext Spk Neg" <- LINEOUT4.
++ *
++ * The amplifier (PM GPIO 18 on the phone, named by q20_audio_amp=): the
++ * speaker widgets' event and the back end's prepare and shutdown keep its
++ * state; it is on while both widgets are powered and a stream runs through
++ * SLIMBUS_0_RX, and board-q20-audio.c drives the pin
++ * (q20_audio_amp_dapm()).  DAPM powers speakers after the LINEOUT PAs and
++ * down before them, so the amplifier comes on after the PAs (and a settle
++ * time) and goes off before they go down, and at the stream's close (the
++ * back end's shutdown comes before its DAPM stop).  Without the parameter
++ * nothing is switched.
+  *
+  * Gains: when the card is complete, every control whose name holds
+  * "Volume" or "Gain" is set to the lowest value it accepts, and each one is
+@@ -57,6 +64,7 @@
+ #include <sound/pcm_params.h>
+ #include <linux/mfd/wcd9xxx/core.h>
+ #include <linux/mfd/wcd9xxx/wcd9xxx-slimslave.h>
++#include <mach/q20_audio.h>
+ #include "msm-pcm-routing.h"
+ #include "../codecs/wcd9310.h"
+ 
+@@ -113,12 +121,39 @@ static int q20_snd_mclk_event(struct snd_soc_dapm_widget *w,
+ 	return 0;
+ }
+ 
++/* The amplifier: on while both speaker widgets are up and a stream runs through the back end. */
++static DEFINE_MUTEX(q20_snd_amp_lock);
++static unsigned int q20_snd_spk_up;	/* bit 0 "Ext Spk Pos", bit 1 "Ext Spk Neg" */
++static bool q20_snd_stream;
++
++/* q20_snd_amp_lock held. */
++static void q20_snd_amp_update(bool settle)
++{
++	q20_audio_amp_dapm(q20_snd_spk_up == 3 && q20_snd_stream, settle);
++}
++
++/* SND_SOC_DAPM_SPK: POST_PMU (after the PAs) and PRE_PMD (before them). */
++static int q20_snd_spk_event(struct snd_soc_dapm_widget *w,
++			     struct snd_kcontrol *kcontrol, int event)
++{
++	unsigned int bit = strcmp(w->name, "Ext Spk Neg") ? 1 : 2;
++
++	mutex_lock(&q20_snd_amp_lock);
++	if (SND_SOC_DAPM_EVENT_ON(event))
++		q20_snd_spk_up |= bit;
++	else
++		q20_snd_spk_up &= ~bit;
++	q20_snd_amp_update(SND_SOC_DAPM_EVENT_ON(event));
++	mutex_unlock(&q20_snd_amp_lock);
++	return 0;
++}
++
+ static const struct snd_soc_dapm_widget q20_snd_widgets[] = {
+ 	SND_SOC_DAPM_SUPPLY("MCLK", SND_SOC_NOPM, 0, 0, q20_snd_mclk_event,
+ 			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+-	/* [assumed] the amplifier's inputs; no event: the amplifier is switched elsewhere */
+-	SND_SOC_DAPM_SPK("Ext Spk Pos", NULL),
+-	SND_SOC_DAPM_SPK("Ext Spk Neg", NULL),
++	/* [assumed] the amplifier's inputs; the event switches the amplifier (see the top) */
++	SND_SOC_DAPM_SPK("Ext Spk Pos", q20_snd_spk_event),
++	SND_SOC_DAPM_SPK("Ext Spk Neg", q20_snd_spk_event),
+ };
+ 
+ static const struct snd_soc_dapm_route q20_snd_routes[] = {
+@@ -174,8 +209,29 @@ static int q20_snd_rx_hw_params(struct snd_pcm_substream *substream, struct snd_
+ 	return rc;
+ }
+ 
++/* The back end's prepare: before DAPM starts the stream; the path may already be up. */
++static int q20_snd_rx_prepare(struct snd_pcm_substream *substream)
++{
++	mutex_lock(&q20_snd_amp_lock);
++	q20_snd_stream = true;
++	q20_snd_amp_update(false);
++	mutex_unlock(&q20_snd_amp_lock);
++	return 0;
++}
++
++/* The back end's shutdown (the stream's close): before DAPM stops the stream. */
++static void q20_snd_rx_shutdown(struct snd_pcm_substream *substream)
++{
++	mutex_lock(&q20_snd_amp_lock);
++	q20_snd_stream = false;
++	q20_snd_amp_update(false);
++	mutex_unlock(&q20_snd_amp_lock);
++}
++
+ static struct snd_soc_ops q20_snd_rx_ops = {
+ 	.hw_params = q20_snd_rx_hw_params,
++	.prepare = q20_snd_rx_prepare,
++	.shutdown = q20_snd_rx_shutdown,
+ };
+ 
+ static struct snd_soc_dai_link q20_snd_links[] = {
+@@ -259,7 +315,7 @@ static int q20_snd_gains_down(struct snd_soc_card *card)
+ 	up_read(&sc->controls_rwsem);
+ 	kfree(v);
+ 	kfree(info);
+-	pr_info("%d gain control(s) at their lowest value, %d failed; the amplifier is not switched by the card\n",
++	pr_info("%d gain control(s) at their lowest value, %d failed; the amplifier follows the speaker path (with q20_audio_amp=)\n",
+ 		n, fail);
+ 	return 0;
+ }
+@@ -290,6 +346,11 @@ static int __devinit q20_snd_probe(struct platform_device *pdev)
+ 
+ static int __devexit q20_snd_remove(struct platform_device *pdev)
+ {
++	mutex_lock(&q20_snd_amp_lock);
++	q20_snd_stream = false;
++	q20_snd_spk_up = 0;
++	q20_snd_amp_update(false);
++	mutex_unlock(&q20_snd_amp_lock);
+ 	snd_soc_unregister_card(&q20_snd_card);
+ 	return 0;
+ }

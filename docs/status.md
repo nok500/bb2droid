@@ -107,7 +107,7 @@ data) has been tried.
 | Wi-Fi (BCM4334) | working | device | Association, DHCP, DNS, HTTP. Needs firmware and calibration data from your own phone. The firmware and calibration file come from the phone's own BB10: the installer copies them into the card's firmware area, Android checks them against `/vendor/etc/q20-firmware.txt` at boot and places them in a read-only tmpfs. Not yet run on a phone in this form (before: files in the vendor image). Uses a locally administered address generated on the phone. Regulatory power limits and LTE coexistence are not configured. The driver is a debug build and the supplicant logs verbosely |
 | Wi-Fi tethering | untested | not verified | Out of scope so far |
 | Bluetooth (BCM4334, UART) | partly | device | In the default image (`Q20_WITH_BLUETOOTH` on), radio off after a fresh installation. Patch file from the card's firmware area; without a valid one libbt runs the chip on its ROM firmware (quality unknown). Seen working once with the patch (on, used, off), with an earlier build that had the patch file in the vendor image; pairing, data and LE not recorded. The default-on image and the patch from the firmware area have not run on a phone ([#60](https://github.com/meowingwhitey/bb2droid/issues/60)) |
-| Bluetooth audio | untested | not verified | The A2DP software path is configured. There is no other audio |
+| Bluetooth audio | untested | not verified | The A2DP software path is configured. Besides it, only the speaker of `dev` images |
 | USB serial shell | working | device | Development boot configuration and `dev` images only; a `standard` image never starts it (not verified on a phone). Root, no authentication |
 | adb, MTP | untested | not verified | The init rules exist. Never used with the USB serial switch off |
 | USB host | not working | not verified | |
@@ -151,9 +151,12 @@ data) has been tried.
 
 | Feature | State | Observed | Notes |
 |---|---|---|---|
-| Speaker, earpiece, microphone | not working | | A stub audio HAL is installed so that the system starts. The test kernel can look for the codec over SLIMbus (`q20_audio=probe`); not yet run on a phone. No sound path |
+| Speaker | untested | not verified | `dev` images: the CAF audio HAL plays to the speaker at 48 kHz through the test kernel's sound card (development boot configuration, `q20_audio=play`); not yet run on a phone. The kernel side has played test tones on a phone at 16 and 48 kHz. Fixed codec gains; Android's volume is applied in software. `standard` images: a stub HAL, no sound (the release kernel has no sound card) |
+| Microphone | untested | not verified | `dev` images: the CAF audio HAL records from the handset microphone, mono at 48 kHz, with a fixed gain (+10 dB digital); not yet run on a phone. The kernel side (patches 0094/0095) has recorded speech and taps on a phone. No second microphone, no echo or noise processing of its own (apps bring theirs) |
+| Earpiece | not working | | No paths in the audio HAL yet |
 | Headset jack and detection | not working | | |
-| Camera, flash | not working | | |
+| Torch (flashlight tile) | untested | not verified | `dev` images with a test kernel booted with `q20_torch=on` (in `development.json`): the flashlight tile of Quick Settings switches the torch through a torch-only camera HAL; not yet run on a phone. The kernel side has lit the torch on a phone at BB10's level; it switches it off by itself after at most 300 s. `standard` images: no torch |
+| Camera | not working | | No image capture. `dev` images list one back camera that cannot be opened (it carries the torch); camera apps show an error |
 
 ## Android system
 

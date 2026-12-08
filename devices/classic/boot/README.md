@@ -173,10 +173,92 @@ the HAL in the build record) while the last `q20_bt=` word of the command line i
 | Switch | What it does |
 |---|---|
 | `q20_audio=state` | Logs the audio clocks, the codec's pins and rails and PM GPIO 18 and 34, and the SLIMbus manager's registers while its clock runs. Reads only. Needs `CONFIG_Q20_AUDIO_PROBE` (test configuration) |
-| `q20_audio=probe` | The same, then brings up the SLIMbus manager, resets the codec through PM GPIO 34 (`,noreset` leaves it) and lets the codec core driver read the WCD9310's ID. No sound card. Not in `default.json` or `development.json` |
+| `q20_audio=probe` | The same, then brings up the SLIMbus manager, resets the codec through PM GPIO 34 (`,noreset` leaves it) and lets the codec core driver read the WCD9310's ID. No sound card |
+| `q20_audio=play` | Speaker playback through the audio DSP BB10 left running: adopts its shared-memory channel, wakes the SLIMbus, resets and binds the codec and registers the sound card `q20-classic-snd` with every gain at its lowest. Needs `CONFIG_Q20_AUDIO_PLAY` (test configuration) |
+| `,pll4vote` | With `play`: holds the applications processor's vote for PLL4, the SLIMbus clock's source. Without it the bus stops when the DSP goes idle and codec access times out |
+| `,rebootbus` | With `play`: switches the SLIMbus component off before the controller's probe, so the framer boots the bus anew and the codec enumerates again |
+| `,adoptsat` | With `play`: serves the DSP's SLIMbus satellite at the logical address BB10 gave it (it never reports present again); without it the DSP cannot start its output port |
+| `,slimlog` | With `play`: logs every SLIMbus manager message and the PLL4 state. For debugging only |
+| `q20_audio_amp=pm:18` | The speaker amplifier's enable, PM8921 GPIO 18 (active high). The card switches it with the speaker path (on after the line-out amplifiers, off before them); `/sys/kernel/q20_audio/amp` switches it by hand for tests. Without it nothing switches the amplifier and the speaker stays silent |
 
-Neither has run on a phone yet. [`kernel/msm8960/README.md`](../../../kernel/msm8960/README.md),
+`development.json` carries `q20_audio=play,pll4vote,rebootbus,adoptsat q20_audio_amp=pm:18`, so a `dev`
+image's test kernel brings up the speaker at boot; `default.json` has no audio switch, and the release
+kernel has none of these options. On the phone, with those words, the speaker plays at 16 and 48 kHz
+without a pop (44.1 kHz still underruns). `dev` images carry the CAF audio HAL for this card
+(`Q20_AUDIO_HAL=caf`, `devices/classic/android/device/audio/`), which opens it at 48 kHz only;
+`standard` images keep the stub HAL (issue #63).
+[`kernel/msm8960/README.md`](../../../kernel/msm8960/README.md),
 "Finding the audio codec", says what the kernel reads and writes.
+
+### CPU idle (test kernel only)
+
+`development.json` carries `q20_idle=wfi`; `default.json` has no idle word, and without one the idle
+loop spins as before. The words need `CONFIG_Q20_IDLE` (test configuration); `make-atags.py` refuses
+`survey` and `wfi` for another kernel. On the phone, `wfi` has run with the development command line:
+the cores were idle about 90 % of the time, the phone ran cooler, and the AP, PMIC and TrustZone
+watchdogs were all served as before.
+
+| Switch | What it does |
+|---|---|
+| `q20_idle=spin` | The default: nothing is read and the idle loop spins (both cores stay busy at the clock BB10 left) |
+| `q20_idle=survey` | Early in the boot, reads and logs the power controllers (SAW2: SPM state and sequence memory) of both cores and the L2, and the TLMM registers of GPIO 104 and of the direct-connect slots. Reads only; the idle loop keeps spinning. Creates `/proc/q20_idle` |
+| `q20_idle=wfi` | The same, then lets the idle loop wait for interrupts (WFI). It refuses, and the loop keeps spinning, unless each core's SPM is off or starts at the clock-gating sequence and the L2's SPM is off |
+
+`/proc/q20_idle` (root) shows WFI entries per CPU, the AP watchdog's pet count and the registers;
+`echo wfi`, `echo spin` switch at run time and `echo gpio` samples GPIO 104 for 10 s. A finite
+`q20_wdt_max` is advised when trying a kernel with new idle code. `hlt` on the command line still turns WFI on without
+any check. [`kernel/msm8960/README.md`](../../../kernel/msm8960/README.md), "WFI in the idle loop",
+says what the kernel reads and writes.
+
+### Torch (test kernel only)
+
+`development.json` carries `q20_torch=on`; `default.json` does not. The word needs `CONFIG_Q20_TORCH`
+(test configuration); `make-atags.py` refuses `on` for another kernel. On the phone the torch has run
+(patches 0096-0098): the LED lit at the brightness of BB10's torch and switched on and off cleanly. With
+those patches alone it went dark after about 22 s, when the chip's timer ended the event; patch 0099,
+which re-triggers the chip only after it reports the event done and so keeps the torch on up to
+`limit_s`, has not run on a phone yet. A `dev` image switches the torch from the flashlight tile of
+Quick Settings through its camera HAL (`devices/classic/android/device/camera/`).
+
+| Switch | What it does |
+|---|---|
+| `q20_torch=off` | The default: nothing is read or written |
+| `q20_torch=on` | Brings up the GSBI8 I2C bus (only when it is found as BB10 left it) and offers the torch as `/sys/class/leds/torch`: 101.6 mA, BB10's level, off by itself after `limit_s` seconds (at most 300) and by the chip within 22.5 s if the kernel stops (it is re-triggered every 10 s while lit, with a short dip). Reads only until the first switch-on. Needs `q20_batt=on` and `q20_thermal=ro` or `on`: without their readings every switch-on is refused |
+
+`/proc/q20_torch` (root) shows the state and the chip's registers.
+[`kernel/msm8960/README.md`](../../../kernel/msm8960/README.md), "Torch through the MAX77387",
+says what the kernel reads and writes.
+
+### Camera power and ID probe (test kernel only)
+
+The word needs `CONFIG_Q20_CAMERA_PROBE` (test configuration); `make-atags.py` refuses `on` for another
+kernel. Not run on a phone yet. At boot it powers nothing; a camera is powered only by a root write to
+`/proc/q20_cam`, for well under a second, and powered down again.
+
+| Switch | What it does |
+|---|---|
+| `q20_cam=off` | The default: nothing is read or written |
+| `q20_cam=on` | Brings up the camera I2C bus (GSBI4, only when it is found as BB10 left it), reads the camera pins, camera clocks and the state of the camera rails, and creates `/proc/q20_cam`. `echo probe rear` or `echo probe front` to that file powers one camera in BB10's order (1.8 V switch, RPM requests for L16 and, rear, L12 with BB10's values, 16 MHz clock, reset), reads the sensor's ID and powers it down; refused unless everything is found as BB10 leaves it with the cameras closed |
+
+`cat /proc/q20_cam` shows the last probe with every step, and the state at boot.
+[`kernel/msm8960/README.md`](../../../kernel/msm8960/README.md), "Camera power and sensor ID probe",
+says what the kernel reads and writes.
+
+### CPU clock and screen-off polls (test kernel only)
+
+The words need `CONFIG_Q20_CPUFREQ_MUX` and `CONFIG_Q20_SCREENOFF` (test configuration);
+`make-atags.py` refuses `on` for another kernel. Not run on a phone yet. `development.json` carries
+`q20_cpufreq=on q20_screenoff=on` (and `q20_cam=on`, above): they only prepare at boot; the clock
+switch and the camera power-up happen only when written to their `/proc` files.
+
+| Switch | What it does |
+|---|---|
+| `q20_cpufreq=off`, `q20_screenoff=off` | The defaults: nothing is read, written or changed |
+| `q20_cpufreq=on` | Creates `/proc/q20_cpufreq`; the cores stay at 1512 MHz. `echo 384`, `756` or `1512` to that file moves both cores to that clock by their clock multiplexers alone (no voltage change), after checking that the clock sources are as BB10 left them |
+| `q20_screenoff=on` | While the screen is off (backlight 0): the keypad, display refresh, holster, USB watch, temperature and battery polls run less often; the power key is still read every 40 ms and wakes the screen as before. `/proc/q20_screenoff` shows the state |
+
+[`kernel/msm8960/README.md`](../../../kernel/msm8960/README.md), "Krait clock switch" and "Slower
+polls while the screen is blanked", say what the kernel reads and writes.
 
 ### Input, sensors, power
 

@@ -1,0 +1,318 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: Q20: torch: re-trigger only after the chip reports
+ the event done
+
+On the phone the torch went dark 22.5 s after the switch-on although the
+driver had re-triggered it at 15 s: 0x08 = 0xC0 and 0xF8 written back to
+back (about 0.1 ms apart, during the ramp-down) do not end the event, so
+the one-shot timer of 0x0E = 0x7C kept running.  STATUS2 then read 0x44
+(DONE, TORCH_TMR expired) while 0x08 still read 0xF8 and 0x06 0xB2, and
+the driver noticed only at its next look, 7.5 s later.
+
+The re-trigger now follows the datasheet (MAX77387 19-6282 Rev 0, p.69:
+poll STATUS2 for DONE before changing values; p.70: TORCH_MODE 000 first,
+then 111, for a new software-triggered event): 0x08 = 0xC0, STATUS2 read
+every millisecond until DONE (at most 30 ms; the ramp-down at 101.6 mA
+takes about 6.7 ms), then 0x08 = 0xF8 and read back.  The LED dips at
+each re-trigger, for about 15 ms by the ramp times.  It runs every 10 s,
+12.5 s inside the chip timer.  The registers and values written are
+unchanged.
+
+STATUS1 and STATUS2 are now read every second while lit: an end by the
+chip (DONE) is reported, as brightness 0 with the reason in the log,
+within about a second, and a fault switches off as before.  LVS4, the
+battery and the SoC are checked before each re-trigger.  /proc/q20_torch
+shows how long 0x08 was off at the last and at the longest re-trigger and
+counts re-triggers without DONE.
+---
+ arch/arm/mach-msm/board-q20-torch.c | 163 +++++++++++++++++++++++++-----------
+ 1 file changed, 112 insertions(+), 51 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-torch.c b/arch/arm/mach-msm/board-q20-torch.c
+index ecd1247..8886c4a 100644
+--- a/arch/arm/mach-msm/board-q20-torch.c
++++ b/arch/arm/mach-msm/board-q20-torch.c
+@@ -41,12 +41,20 @@
+  * stay as BB10 left them), no PMIC register, no regulator and no RPM request.
+  *
+  * The chip timer is one-shot only, so a torch meant to stay on longer is
+- * re-triggered while it is lit (datasheet p.70: TORCH_MODE 000, then 111):
+- * every 15 s 0x08 = 0xC0 then 0xF8, BB10's two values.  If Linux stops
+- * (panic, hang, a watchdog reset that leaves the chip powered) the
+- * re-trigger stops and the chip ends the torch at most 22.5 s after the
+- * last one.  Each re-trigger is an end and a new start of the event; with
+- * the 16.4 ms full-scale ramps the dip lasts a few ms.
++ * re-triggered while it is lit, every 10 s, with BB10's two values: 0x08 =
++ * 0xC0 ends the event, and only when STATUS2 reports it completed (DONE,
++ * after the ramp-down: 16.4 ms full scale, about 6.7 ms at 101.6 mA) does
++ * 0x08 = 0xF8 start a new event and a new one-shot timer (datasheet p.69:
++ * poll STATUS2 for DONE before changing values; p.70: TORCH_MODE 000 first,
++ * then 111, for a new software-triggered event).  On the phone, 0xC0 and
++ * 0xF8 written back to back (about 0.1 ms apart, during the ramp-down) did
++ * not restart the timer: the LED went dark 22.5 s after the switch-on with
++ * STATUS2 0x44 (DONE, TORCH_TMR expired) while 0x08 still read 0xF8.  The
++ * LED therefore dips for about 15 ms at each re-trigger (ramp down, DONE,
++ * ramp up).  If Linux stops (panic, hang, a watchdog reset that leaves the
++ * chip powered) the re-trigger stops and the chip ends the torch at most
++ * 22.5 s after the last one.  STATUS1/2 are read every second while lit, so
++ * an end by the chip is reported (brightness 0) within about a second.
+  *
+  * Switching on (brightness > 0; every value gives the same 101.6 mA, and
+  * max_brightness is 1) is refused, and logged, unless:
+@@ -69,9 +77,10 @@
+  *      (default and maximum 300; /sys/class/leds/torch/limit_s takes 1-300,
+  *      a lower value acts at once); a brightness write while lit does not
+  *      extend it;
+- *   3. every 15 s while lit, before the re-trigger: the conditions above
+- *      again, STATUS1 (a fault switches off and refuses until reboot),
+- *      STATUS2 DONE and 0x08/0x06 (the chip ended the event by itself);
++ *   3. every second while lit: STATUS1 (a fault switches off and refuses
++ *      until reboot) and STATUS2 DONE (the chip ended the event by itself);
++ *      every 10 s, before the re-trigger: the conditions above again, and
++ *      0x08/0x06 read back after it;
+  *   4. suspend (PM notifier), reboot and power off (reboot notifier),
+  *      in process context through I2C;
+  *   5. the chip's own timer, 22.5 s after the last re-trigger, for every
+@@ -89,7 +98,8 @@
+  * /proc/q20_torch (root): state, bus, registers at boot, counters; "read"
+  * reads the registers again; "chiptimer" switches on once without
+  * re-triggers, so that the chip's timer must end the torch after 22.5 s
+- * (checked at 25 s, then switched off by this file in any case).
++ * (seen within a second by the STATUS2 read; at 25 s this file switches off
++ * in any case).
+  *
+  * One log line per change, rate limited.  Hidden unless the test initramfs
+  * is built in.
+@@ -100,6 +110,7 @@
+ #include <linux/device.h>
+ #include <linux/platform_device.h>
+ #include <linux/err.h>
++#include <linux/delay.h>
+ #include <linux/string.h>
+ #include <linux/mutex.h>
+ #include <linux/spinlock.h>
+@@ -160,7 +171,9 @@ extern int q20_thermal_soc_level(void);
+ #define MX_STATUS2_NRESET	BIT(0)
+ 
+ #define Q20_TORCH_LIMIT_MAX_S	300
+-#define Q20_TORCH_REARM_MS	15000	/* re-trigger, 7.5 s inside the chip timer */
++#define Q20_TORCH_REARM_MS	10000	/* re-trigger, 12.5 s inside the chip timer */
++#define Q20_TORCH_POLL_MS	1000	/* STATUS1/2 while lit */
++#define Q20_TORCH_DONE_WAIT_MS	30	/* end of the event after 0x08 = 0xC0 (ramp-down 6.7 ms) */
+ #define Q20_TORCH_CHIPTEST_MS	25000
+ #define Q20_TORCH_CHECK_MS	1000
+ #define Q20_TORCH_RESCUE_MAX	10
+@@ -208,6 +221,8 @@ static bool q20_torch_asleep;		/* between suspend prepare and post */
+ static int q20_torch_limit_s = Q20_TORCH_LIMIT_MAX_S;
+ static int q20_torch_rescues;
+ static ktime_t q20_torch_since, q20_torch_trigger;
++static int q20_torch_gap_us, q20_torch_gap_max_us;	/* 0x08 off during the last/longest re-trigger */
++static int q20_torch_rearms_now;	/* re-triggers of the current switch-on */
+ static int q20_torch_lvs4_seen = -1;
+ static u8 q20_torch_s1, q20_torch_s2;	/* STATUS1/2 at the last look */
+ static char q20_torch_state[96] = "off (q20_torch=on to use the torch)";
+@@ -221,7 +236,7 @@ static const u8 q20_torch_dump_regs[] = {
+ static char q20_torch_boot_dump[160] = "-", q20_torch_last_dump[160] = "-";
+ 
+ static struct {
+-	unsigned long ons, offs, refused, limit_offs, rearms, chip_ended, faults;
++	unsigned long ons, offs, refused, limit_offs, rearms, rearm_nodone, polls, chip_ended, faults;
+ 	unsigned long setups, reads, writes, bus_errors, refused_writes;
+ 	unsigned long verify_fail, rescued, suspend, log_dropped;
+ } q20_torch_st;
+@@ -582,18 +597,19 @@ static void q20_torch_light(bool chiptest)
+ 	q20_torch_chiptest = chiptest;
+ 	q20_torch_since = ktime_get();
+ 	q20_torch_trigger = q20_torch_since;
++	q20_torch_rearms_now = 0;
+ 	q20_torch_st.ons++;
+ 	q20_torch_cdev.brightness = 1;
+ 	hrtimer_start(&q20_torch_timer, ktime_set(q20_torch_limit_s, 0), HRTIMER_MODE_REL);
+ 	queue_delayed_work(q20_torch_wq, &q20_torch_watch,
+-			   msecs_to_jiffies(chiptest ? Q20_TORCH_CHIPTEST_MS : Q20_TORCH_REARM_MS));
++			   msecs_to_jiffies(Q20_TORCH_POLL_MS));
+ 	if (chiptest)
+ 		q20_torch_log("on for the chip timer test: 0x06 0x%02x (101.6 mA) 0x08 0x%02x, no re-trigger: the chip must end it after %d ms",
+ 			      cur, mode, MX_TORCH_TMR_MS);
+ 	else
+-		q20_torch_log("on: 0x06 0x%02x (code %d, 101.6 mA) 0x08 0x%02x; limit %d s, re-trigger every %d s, chip timer %d ms",
++		q20_torch_log("on: 0x06 0x%02x (code %d, 101.6 mA) 0x08 0x%02x; limit %d s, re-trigger every %d s after DONE, STATUS every %d ms, chip timer %d ms",
+ 			      cur, MX_TORCH_CODE, mode, q20_torch_limit_s,
+-			      Q20_TORCH_REARM_MS / 1000, MX_TORCH_TMR_MS);
++			      Q20_TORCH_REARM_MS / 1000, Q20_TORCH_POLL_MS, MX_TORCH_TMR_MS);
+ 	snprintf(q20_torch_state, sizeof(q20_torch_state), "on%s",
+ 		 chiptest ? " (chip timer test)" : "");
+ }
+@@ -626,11 +642,56 @@ static void q20_torch_work_fn(struct work_struct *work)
+ 	mutex_unlock(&q20_torch_lock);
+ }
+ 
+-/* While lit: check, then re-trigger.  After an off: the second look. */
++/*
++ * Re-trigger (datasheet p.69-70): TORCH_MODE 000 ends the event; once
++ * STATUS2 reports it completed (DONE), TORCH_MODE 111 starts a new event and
++ * a new one-shot timer.  0x08 is written with BB10's two values only.  Lock
++ * held, the torch lit.
++ */
++static int q20_torch_retrigger(void)
++{
++	ktime_t t0, t1;
++	u8 s2 = 0, mode = 0;
++	bool done = false;
++	int i, rc, waited = 0;
++
++	rc = q20_torch_wr(MX_MODE_SEL, MX_MODE_OFF);
++	if (rc)
++		return rc;
++	t0 = ktime_get();
++	for (i = 0; i < Q20_TORCH_DONE_WAIT_MS && !done; i++) {
++		usleep_range(1000, 1100);
++		waited = i + 1;
++		if (!q20_torch_rd(MX_STATUS2, &s2) && (s2 & MX_STATUS2_DONE))
++			done = true;
++	}
++	rc = q20_torch_wr(MX_MODE_SEL, MX_MODE_TORCH);
++	t1 = ktime_get();
++	if (!rc)
++		rc = q20_torch_rd(MX_MODE_SEL, &mode);
++	if (!rc && mode != MX_MODE_TORCH)
++		rc = -EIO;
++	q20_torch_gap_us = (int)ktime_to_us(ktime_sub(t1, t0));
++	if (q20_torch_gap_us > q20_torch_gap_max_us)
++		q20_torch_gap_max_us = q20_torch_gap_us;
++	q20_torch_trigger = t1;
++	q20_torch_st.rearms++;
++	q20_torch_rearms_now++;
++	if (!done)
++		q20_torch_st.rearm_nodone++;
++	if (!done || q20_torch_rearms_now == 1)
++		q20_torch_log("re-trigger %d: %s after %d ms (STATUS2 0x%02x), 0x08 0xc0 for %d us, then 0x%02x (%d)",
++			      q20_torch_rearms_now, done ? "DONE" : "no DONE", waited, s2,
++			      q20_torch_gap_us, mode, rc);
++	return rc;
++}
++
++/* While lit: STATUS1/2 every second, the re-trigger every 10 s.  After an off: the second look. */
+ static void q20_torch_watch_fn(struct work_struct *work)
+ {
+ 	u8 s1 = 0, s2 = 0, mode = 0, cur = 0;
+-	char why[96];
++	s64 since_trig, since_on;
++	char why[112];
+ 	int rc;
+ 
+ 	mutex_lock(&q20_torch_lock);
+@@ -658,18 +719,12 @@ static void q20_torch_watch_fn(struct work_struct *work)
+ 				   msecs_to_jiffies(Q20_TORCH_CHECK_MS));
+ 		goto out;
+ 	}
+-	if (!q20_torch_conditions()) {
+-		snprintf(why, sizeof(why), "%s", q20_torch_why);
+-		q20_torch_dark(why);
+-		goto out;
+-	}
++	q20_torch_st.polls++;
++	since_trig = ktime_to_ms(ktime_sub(ktime_get(), q20_torch_trigger));
++	since_on = ktime_to_ms(ktime_sub(ktime_get(), q20_torch_since));
+ 	rc = q20_torch_rd(MX_STATUS1, &s1);
+ 	if (!rc)
+ 		rc = q20_torch_rd(MX_STATUS2, &s2);
+-	if (!rc)
+-		rc = q20_torch_rd(MX_MODE_SEL, &mode);
+-	if (!rc)
+-		rc = q20_torch_rd(MX_ITORCH1, &cur);
+ 	if (rc) {
+ 		snprintf(why, sizeof(why), "chip not read while lit (%d)", rc);
+ 		q20_torch_dark(why);
+@@ -684,37 +739,39 @@ static void q20_torch_watch_fn(struct work_struct *work)
+ 		q20_torch_dark(why);
+ 		goto out;
+ 	}
+-	if ((s2 & MX_STATUS2_DONE) || mode != MX_MODE_TORCH || cur != MX_ITORCH_ON) {
++	if (s2 & MX_STATUS2_DONE) {
+ 		q20_torch_st.chip_ended++;
+-		snprintf(why, sizeof(why), "%s: STATUS2 0x%02x 0x08 0x%02x 0x06 0x%02x after %lld ms",
++		snprintf(why, sizeof(why), "%s: STATUS2 0x%02x, %lld ms after the last trigger, %lld ms after the switch-on, %d re-trigger(s)",
+ 			 q20_torch_chiptest ? "chip timer test passed, the chip ended it" :
+-			 "the chip ended it", s2, mode, cur,
+-			 ktime_to_ms(ktime_sub(ktime_get(), q20_torch_trigger)));
++			 "the chip ended it", s2, since_trig, since_on, q20_torch_rearms_now);
+ 		q20_torch_dark(why);
+ 		goto out;
+ 	}
+ 	if (q20_torch_chiptest) {
+-		snprintf(why, sizeof(why), "chip timer test: no end seen in STATUS2 0x%02x / 0x08 0x%02x after %d ms",
+-			 s2, mode, Q20_TORCH_CHIPTEST_MS);
+-		pr_err("q20: torch: %s\n", why);
+-		q20_torch_dark(why);
+-		goto out;
+-	}
+-	/* Re-trigger (datasheet p.70): TORCH_MODE 000, then 111; restarts the one-shot timer. */
+-	rc = q20_torch_wr(MX_MODE_SEL, MX_MODE_OFF);
+-	if (!rc)
+-		rc = q20_torch_wr(MX_MODE_SEL, MX_MODE_TORCH);
+-	if (!rc)
+-		rc = q20_torch_rd(MX_MODE_SEL, &mode);
+-	if (rc || mode != MX_MODE_TORCH) {
+-		snprintf(why, sizeof(why), "re-trigger failed (%d, 0x08 0x%02x)", rc, mode);
+-		q20_torch_dark(why);
+-		goto out;
++		if (since_trig >= Q20_TORCH_CHIPTEST_MS) {
++			snprintf(why, sizeof(why), "chip timer test: no end seen in STATUS2 (0x%02x) after %lld ms",
++				 s2, since_trig);
++			pr_err("q20: torch: %s\n", why);
++			q20_torch_dark(why);
++			goto out;
++		}
++	} else if (since_trig >= Q20_TORCH_REARM_MS - Q20_TORCH_POLL_MS / 2) {
++		if (!q20_torch_conditions()) {
++			snprintf(why, sizeof(why), "%s", q20_torch_why);
++			q20_torch_dark(why);
++			goto out;
++		}
++		rc = q20_torch_retrigger();
++		if (!rc)
++			rc = q20_torch_rd(MX_ITORCH1, &cur);
++		if (rc || cur != MX_ITORCH_ON) {
++			snprintf(why, sizeof(why), "re-trigger failed (%d, 0x06 0x%02x)", rc, cur);
++			q20_torch_dark(why);
++			goto out;
++		}
+ 	}
+-	q20_torch_trigger = ktime_get();
+-	q20_torch_st.rearms++;
+ 	queue_delayed_work(q20_torch_wq, &q20_torch_watch,
+-			   msecs_to_jiffies(Q20_TORCH_REARM_MS));
++			   msecs_to_jiffies(Q20_TORCH_POLL_MS));
+ out:
+ 	mutex_unlock(&q20_torch_lock);
+ }
+@@ -875,12 +932,16 @@ static int q20_torch_proc_show(struct seq_file *m, void *v)
+ 	seq_printf(m, "chip at last read: %s\n", q20_torch_last_dump);
+ 	seq_printf(m, "status at the last look: STATUS1 0x%02x STATUS2 0x%02x\n",
+ 		   q20_torch_s1, q20_torch_s2);
++	seq_printf(m, "re-trigger: every %d s after STATUS2 DONE; 0x08 0xc0 for %d us last time, %d us at most; %d this switch-on\n",
++		   Q20_TORCH_REARM_MS / 1000, q20_torch_gap_us, q20_torch_gap_max_us,
++		   q20_torch_rearms_now);
+ 	seq_printf(m, "last refusal: %s\n", q20_torch_why);
+ 	seq_printf(m, "writes allowed: 0x08 c0/f8, 0x06 00/b2, 0x07 00, 0x0a 00, 0x0b 00, 0x0c 00, 0x10 5f, 0x11 01, 0x09 c6, 0x0d cf, 0x0e %02x (chip timer %d ms)\n",
+ 		   MX_TORCH_TMR_VAL, MX_TORCH_TMR_MS);
+-	seq_printf(m, "counters: ons %lu offs %lu refused %lu limit_offs %lu rearms %lu chip_ended %lu faults %lu setups %lu reads %lu writes %lu bus_errors %lu refused_writes %lu verify_fail %lu rescued %lu suspend %lu log_dropped %lu\n",
++	seq_printf(m, "counters: ons %lu offs %lu refused %lu limit_offs %lu rearms %lu rearm_nodone %lu polls %lu chip_ended %lu faults %lu setups %lu reads %lu writes %lu bus_errors %lu refused_writes %lu verify_fail %lu rescued %lu suspend %lu log_dropped %lu\n",
+ 		   q20_torch_st.ons, q20_torch_st.offs, q20_torch_st.refused,
+ 		   q20_torch_st.limit_offs, q20_torch_st.rearms,
++		   q20_torch_st.rearm_nodone, q20_torch_st.polls,
+ 		   q20_torch_st.chip_ended, q20_torch_st.faults,
+ 		   q20_torch_st.setups, q20_torch_st.reads, q20_torch_st.writes,
+ 		   q20_torch_st.bus_errors, q20_torch_st.refused_writes,
+@@ -1035,7 +1096,7 @@ static int __init q20_torch_init(void)
+ 	atomic_notifier_chain_register(&panic_notifier_list, &q20_torch_panic_nb);
+ 	q20_torch_registered = true;
+ 	snprintf(q20_torch_state, sizeof(q20_torch_state), "off");
+-	pr_info("q20: torch: LED \"torch\": 101.6 mA (0x06 = 0x%02x) when on, limit %d s (limit_s), re-trigger every %d s, chip timer 0x0e = 0x%02x (%d ms one-shot); nothing written until the first switch-on\n",
++	pr_info("q20: torch: LED \"torch\": 101.6 mA (0x06 = 0x%02x) when on, limit %d s (limit_s), re-trigger every %d s after STATUS2 DONE, chip timer 0x0e = 0x%02x (%d ms one-shot); nothing written until the first switch-on\n",
+ 		MX_ITORCH_ON, q20_torch_limit_s, Q20_TORCH_REARM_MS / 1000,
+ 		MX_TORCH_TMR_VAL, MX_TORCH_TMR_MS);
+ proc:

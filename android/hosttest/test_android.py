@@ -151,7 +151,8 @@ class Definition(unittest.TestCase):
         standard, dev = data['flavours']['standard'], data['flavours']['dev']
         self.assertEqual((standard['ramdisk'], standard['signing'], standard['build_record']), ('plain', 'own-keys', 'required'))
         self.assertTrue(standard['release_kernel'])
-        self.assertEqual(standard['fixed_switches'], {'Q20_FIRMWARE_IN_IMAGE': 'false'})
+        self.assertEqual(standard['fixed_switches'], {'Q20_AUDIO_HAL': 'stub', 'Q20_CAMERA_HAL': 'none',
+                                                      'Q20_FIRMWARE_IN_IMAGE': 'false'})
         self.assertEqual((dev['ramdisk'], dev['signing']), ('debug', 'any'))
         for name in data['flavours']:
             self.assertTrue(os.path.isfile(os.path.join(ROOT, data['flavours'][name]['boot_config'])), name)
@@ -188,21 +189,36 @@ class Definition(unittest.TestCase):
 
     def test_switches(self):
         data = flavour.load()
-        fixed = {'Q20_FIRMWARE_IN_IMAGE': 'false'}
+        fixed = {'Q20_AUDIO_HAL': 'stub', 'Q20_CAMERA_HAL': 'none', 'Q20_FIRMWARE_IN_IMAGE': 'false'}
         self.assertEqual(flavour.switches(data, 'standard', {}), fixed)
         self.assertEqual(flavour.switches(data, 'standard', {'Q20_FIRMWARE_IN_IMAGE': 'false'}), fixed)
+        self.assertEqual(flavour.switches(data, 'standard', {'Q20_AUDIO_HAL': 'stub'}), fixed)
         with self.assertRaises(flavour.Refused):
             flavour.switches(data, 'standard', {'Q20_FIRMWARE_IN_IMAGE': 'true'})
+        # The release kernel has no sound card: a standard image carries the stub audio HAL.
+        with self.assertRaises(flavour.Refused):
+            flavour.switches(data, 'standard', {'Q20_AUDIO_HAL': 'caf'})
+        # Nor a torch: a standard image carries no camera HAL.
+        with self.assertRaises(flavour.Refused):
+            flavour.switches(data, 'standard', {'Q20_CAMERA_HAL': 'torch'})
         self.assertEqual(flavour.switches(data, 'dev', {'Q20_FIRMWARE_IN_IMAGE': 'true'}), {})
+        self.assertEqual(flavour.switches(data, 'dev', {'Q20_AUDIO_HAL': 'caf'}), {})
+        self.assertEqual(flavour.switches(data, 'dev', {'Q20_CAMERA_HAL': 'torch'}), {})
         with self.assertRaises(flavour.Refused):
             flavour.switches(data, 'beta', {})
 
     def test_command_line(self):
         status, output = run([FLAVOUR_PY, 'switches', 'standard'], {'Q20_FIRMWARE_IN_IMAGE': 'false'})
-        self.assertEqual((status, output), (0, 'Q20_FIRMWARE_IN_IMAGE=false\n'))
+        self.assertEqual((status, output), (0, 'Q20_AUDIO_HAL=stub\nQ20_CAMERA_HAL=none\nQ20_FIRMWARE_IN_IMAGE=false\n'))
         status, output = run([FLAVOUR_PY, 'switches', 'standard'], {'Q20_FIRMWARE_IN_IMAGE': 'true'})
         self.assertEqual(status, 3, output)
         self.assertIn('Q20_FIRMWARE_IN_IMAGE', output)
+        status, output = run([FLAVOUR_PY, 'switches', 'standard'], {'Q20_AUDIO_HAL': 'caf'})
+        self.assertEqual(status, 3, output)
+        self.assertIn('Q20_AUDIO_HAL', output)
+        status, output = run([FLAVOUR_PY, 'switches', 'standard'], {'Q20_CAMERA_HAL': 'torch'})
+        self.assertEqual(status, 3, output)
+        self.assertIn('Q20_CAMERA_HAL', output)
         self.assertEqual(run([FLAVOUR_PY, 'get', 'dev', 'ramdisk']), (0, 'debug\n'))
         self.assertEqual(run([FLAVOUR_PY, 'names']), (0, 'dev\nstandard\n'))
         self.assertEqual(run([FLAVOUR_PY, 'get', 'dev', 'fixed_switches'])[0], 3)
@@ -506,6 +522,19 @@ class Implementation(unittest.TestCase):
             self.assertIn('TARGET_VENDOR_PROP += $(DEVICE_PATH)/flavour/$(or $(BB2DROID_FLAVOUR),dev).prop', source.read())
         self.assertIn('PRODUCT_DEFAULT_DEV_CERTIFICATE := $(BB2DROID_SIGNING_KEYS)/%s' % data['signing']['default_key'], text)
         self.assertRegex(text, r'ifeq \(\$\(BB2DROID_FLAVOUR\),dev\)\nDEVICE_PACKAGE_OVERLAYS \+= \$\(LOCAL_PATH\)/overlay-dev')
+        # The audio HAL: CAF for dev by default, the stub for standard, which the definition fixes (the release
+        # kernel has no sound card); the dev default is the only place caf is chosen.
+        self.assertIn('ifeq ($(BB2DROID_FLAVOUR),dev)\nQ20_AUDIO_HAL ?= caf\nelse\nQ20_AUDIO_HAL ?= stub\nendif\n', text)
+        self.assertEqual(data['flavours']['standard']['fixed_switches']['Q20_AUDIO_HAL'], 'stub')
+        self.assertNotIn('Q20_AUDIO_HAL', data['flavours']['dev']['fixed_switches'])
+        # The torch-only camera HAL: dev by default, none for standard, which the definition fixes (the release
+        # kernel has no torch); device.mk and BoardConfig.mk compute the same default.
+        camera = 'ifeq ($(BB2DROID_FLAVOUR),dev)\nQ20_CAMERA_HAL ?= torch\nelse\nQ20_CAMERA_HAL ?= none\nendif\n'
+        self.assertIn(camera, text)
+        with open(os.path.join(DEVICE, 'BoardConfig.mk'), encoding='utf-8') as source:
+            self.assertIn(camera, source.read())
+        self.assertEqual(data['flavours']['standard']['fixed_switches']['Q20_CAMERA_HAL'], 'none')
+        self.assertNotIn('Q20_CAMERA_HAL', data['flavours']['dev']['fixed_switches'])
 
     def test_lock_screen_overlay_is_dev_only(self):
         found = []

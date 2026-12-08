@@ -11,10 +11,15 @@ Prints one line per check, "ok   <check>", "FAIL <check>: <why>" or "skip <check
    (first and last sample 0, rise and fall monotonic), the same bytes twice, a pinned sha256.
 2. Refusals: out-of-range or malformed arguments give rc 2 and nothing on standard output; play
    refuses before it opens anything.
-3. play, info and ctl of the host build against a folder with no device and with plain files.
+3. play, record, info and ctl of the host build against a folder with no device and with plain
+   files.
 4. play, info and ctl against the simulated card (fake-alsa.c): play writes exactly the frames
    gen writes, the fallback when the driver refuses the period, underrun, timeout, busy device,
    control listing, reading, setting, refusals that write nothing.
+   record against the simulated card: the WAV file is valid and holds exactly the frames the
+   card delivered; every level and block line against values computed here from the same
+   samples; one period per read; overrun, timeout, busy device, a driver that refuses the
+   period or the rate; refusals that open and write nothing.
 5. The ARM binary: 32-bit ARM, static, no interpreter, no dynamic section, the recorded sha256,
    no path of the build machine; its gen output is compared when qemu-arm is installed.
 """
@@ -27,6 +32,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import wave
 
 # sha256 of `audio-tone gen` with the defaults (1000 Hz, -30 dBFS, 200 ms, 48000 Hz, 2 channels).
 # The generator is integer-only, so every build of the program must give these bytes.
@@ -46,11 +52,11 @@ def check(name, cond, why=""):
     return cond
 
 
-def run(cmd, env=None, timeout=60):
+def run(cmd, env=None, timeout=60, cwd=None):
     e = dict(os.environ)
     e.pop("FAKE_ALSA", None)
     e.update(env or {})
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=e, timeout=timeout)
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=e, timeout=timeout, cwd=cwd)
     return p.returncode, p.stdout, p.stderr.decode("ascii", "replace")
 
 
@@ -231,31 +237,37 @@ def check_format(name, rc, text):
 def check_plain_files(host, work):
     snd = os.path.join(work, "snd")
     shutil.rmtree(snd, ignore_errors=True)
-    for cmd, want in ((["play"], (3, "open_failed")), (["info"], (3, "open_failed")),
+    wav_path = os.path.join(work, "plain.wav")
+    record = ["record", "-t", "100", "-o", wav_path]
+    for cmd, want in ((["play"], (3, "open_failed")), (record, (3, "open_failed")), (["info"], (3, "open_failed")),
                       (["ctl", "list"], (3, "open_failed")), (["ctl", "get", "x"], (3, "open_failed"))):
         rc, out, _ = run([host] + cmd)
         text = out.decode()
-        check(f"no device folder: {' '.join(cmd)} -> rc {want[0]} {want[1]}",
+        label = "record" if cmd is record else " ".join(cmd)
+        check(f"no device folder: {label} -> rc {want[0]} {want[1]}",
               rc == want[0] and last_result(text) == want and "ENOENT" in text, text[-160:])
-        check_format(f"no device folder: {' '.join(cmd)}", rc, text)
+        check_format(f"no device folder: {label}", rc, text)
+    check("no device folder: record created no output file", not os.path.exists(wav_path))
     os.makedirs(snd)
-    for leaf in ("pcmC0D0p", "controlC0"):
+    leaves = ("pcmC0D0p", "pcmC0D0c", "controlC0")
+    for leaf in leaves:
         open(os.path.join(snd, leaf), "wb").close()
-    for cmd in (["play"], ["info"], ["ctl", "list"]):
+    for cmd in (["play"], record, ["info"], ["ctl", "list"]):
         rc, out, _ = run([host] + cmd)
         text = out.decode()
-        check(f"plain files: {' '.join(cmd)} -> rc 4 ioctl_failed (ENOTTY)",
+        check(f"plain files: {cmd[0] if cmd is record else ' '.join(cmd)} -> rc 4 ioctl_failed (ENOTTY)",
               rc == 4 and last_result(text) == (4, "ioctl_failed") and "errno=ENOTTY" in text, text[-160:])
+    check("plain files: record created no output file", not os.path.exists(wav_path))
     rc, out, _ = run([host, "ctl", "list"])
     check("plain files: nothing was written into them",
-          all(os.path.getsize(os.path.join(snd, leaf)) == 0 for leaf in ("pcmC0D0p", "controlC0")))
+          all(os.path.getsize(os.path.join(snd, leaf)) == 0 for leaf in leaves))
 
 
 # ---------------------------------------------------------------------------------------------
 # 4. simulated card
 
 
-def fake_run(fake, work, args, mode=None, timeout=60):
+def fake_run(fake, work, args, mode=None, timeout=60, cwd=None):
     cap = os.path.join(work, "fake-pcm.raw")
     log = os.path.join(work, "fake-ioctl.log")
     for p in (cap, log):
@@ -264,7 +276,7 @@ def fake_run(fake, work, args, mode=None, timeout=60):
     env = {"FAKE_ALSA_PCM": cap, "FAKE_ALSA_LOG": log}
     if mode:
         env["FAKE_ALSA"] = mode
-    rc, out, _ = run([fake] + args, env, timeout)
+    rc, out, _ = run([fake] + args, env, timeout, cwd)
     data = open(cap, "rb").read() if os.path.exists(cap) else b""
     ioctls = open(log).read() if os.path.exists(log) else ""
     return rc, out.decode(), data, ioctls
@@ -279,8 +291,8 @@ def check_fake(fake, host, work, gen_default):
           re.search(r"^AUDIOTONE hw_params access=RW_INTERLEAVED format=S16_LE rate=48000 channels=2 .*period_frames=960 periods=4 buffer_frames=3840", text, re.M)
           and "AUDIOTONE write frames_written=9600 of=9600" in text and "AUDIOTONE drain ok" in text, text)
     order = [ln.split()[0] for ln in log.splitlines()]
-    check("fake play: refine, hw_params, sw_params, prepare, drain in that order",
-          order == ["HW_REFINE", "HW_PARAMS", "SW_PARAMS", "PREPARE", "DRAIN"], str(order))
+    check("fake play: open, refine, hw_params, sw_params, prepare, drain in that order",
+          order == ["OPEN", "HW_REFINE", "HW_PARAMS", "SW_PARAMS", "PREPARE", "DRAIN"], str(order))
 
     args = ["-f", "440", "-a", "-12", "-t", "50", "-r", "8000", "-n", "1"]
     rc, text, data, _ = fake_run(fake, work, ["play"] + args)
@@ -306,13 +318,19 @@ def check_fake(fake, host, work, gen_default):
 
     rc, text, _, _ = fake_run(fake, work, ["info"])
     check_format("fake info", rc, text)
-    check("fake info: card, both PCM devices, the selected playback device",
+    check("fake info: card, every PCM device and stream, both streams of the selected device",
           rc == 0 and "AUDIOTONE ctl_version 2.0.7" in text and "id='fake'" in text
           and "pcm_device card=0 device=0 subdevice=0 stream=playback" in text
+          and "pcm_device card=0 device=0 subdevice=0 stream=capture" in text
           and "pcm_device card=0 device=1 subdevice=0 stream=capture" in text
-          and "AUDIOTONE pcm_info card=0 device=0" in text, text)
+          and "AUDIOTONE pcm_info card=0 device=0 subdevice=0 stream=playback" in text
+          and "AUDIOTONE pcm_info card=0 device=0 subdevice=0 stream=capture" in text, text)
     rc, text, _, _ = fake_run(fake, work, ["info", "-d", "1"])
-    check("fake info -d 1 (capture only): rc 3 not_found", rc == 3 and last_result(text) == (3, "not_found"))
+    check("fake info -d 1 (capture only): rc 0, capture shown, playback missing",
+          rc == 0 and last_result(text) == (0, "ok") and "AUDIOTONE no_stream device=1 stream=playback errno=ENOENT" in text
+          and "AUDIOTONE pcm_info card=0 device=1 subdevice=0 stream=capture" in text, text[-300:])
+    rc, text, _, _ = fake_run(fake, work, ["info", "-d", "2"])
+    check("fake info -d 2 (no such device): rc 3 not_found", rc == 3 and last_result(text) == (3, "not_found"))
 
     rc, text, _, _ = fake_run(fake, work, ["ctl", "list"])
     check_format("fake ctl list", rc, text)
@@ -364,6 +382,261 @@ def check_fake(fake, host, work, gen_default):
               rc == want_rc and last_result(text) == (want_rc, word) and all(n in text for n in needles)
               and (("WRITE numid=" in log) == writes), text[-300:])
     check_format("fake ctl set", *fake_run(fake, work, ["ctl", "set", "Speaker Volume", "60"])[:2])
+
+
+# ---------------------------------------------------------------------------------------------
+# 4b. record against the simulated card
+
+# A level is printed with one decimal: 0.05 dB of rounding plus the program's own error, which is
+# far below 0.01 dB. The goal stated in the README is 0.1 dB.
+DB_TOL = 0.06
+FS2 = 32767 ** 2
+
+
+def kv_of(line):
+    """The key=value items of an output line."""
+    return dict(item.split("=", 1) for item in line.split()[2:] if "=" in item)
+
+
+def lines_of(text, what):
+    return [kv_of(ln) for ln in text.splitlines() if ln.startswith(f"AUDIOTONE {what} ")]
+
+
+def power_db(num, den):
+    """10 log10(num / den) for exact integers, None for no energy."""
+    return None if num == 0 else 10 * math.log10(num / den)
+
+
+def db_ok(printed, exact):
+    if exact is None:
+        return printed == "-inf"
+    return bool(re.fullmatch(r"-?\d+\.\d", printed or "")) and abs(float(printed) - exact) <= DB_TOL
+
+
+def expected_level(x):
+    """What a level line must say for the samples x of one channel."""
+    n = len(x)
+    if not n:
+        return dict(frames=0, peak=0, peak_dbfs=None, rms_dbfs=None, rms_raw_dbfs=None, dc=0.0,
+                    clipped=0, min=0, max=0, verdict="none")
+    s1, s2 = sum(x), sum(v * v for v in x)
+    peak, lo, hi = max(abs(v) for v in x), min(x), max(x)
+    clipped = sum(1 for v in x if v in (-32768, 32767))
+    verdict = ("constant" if lo else "zero") if lo == hi else ("clipping" if clipped else "signal")
+    return dict(frames=n, peak=peak, peak_dbfs=power_db(peak * peak, FS2),
+                rms_dbfs=power_db(n * s2 - s1 * s1, n * n * FS2), rms_raw_dbfs=power_db(s2, n * FS2),
+                dc=s1 / n, clipped=clipped, min=lo, max=hi, verdict=verdict)
+
+
+def level_problems(kv, want):
+    bad = [k for k in ("frames", "peak", "clipped", "min", "max") if kv.get(k) != str(want[k])]
+    bad += [k for k in ("peak_dbfs", "rms_dbfs", "rms_raw_dbfs") if not db_ok(kv.get(k), want[k])]
+    if not re.fullmatch(r"-?\d+\.\d", kv.get("dc", "")) or abs(float(kv["dc"]) - want["dc"]) > 0.05 + 1e-9:
+        bad.append("dc")
+    if kv.get("verdict") != want["verdict"]:
+        bad.append("verdict")
+    return [f"{k}: printed {kv.get(k)} want {want[k]}" for k in bad]
+
+
+def expected_blocks(frames, ch, rate):
+    """(start_ms, frames, [RMS dBFS with the block's mean removed], [peak]) per 100 ms block."""
+    blocks, k = [], 0
+    while k * rate // 10 < len(frames):
+        part = frames[k * rate // 10:min((k + 1) * rate // 10, len(frames))]
+        m, rms, peaks = len(part), [], []
+        for c in range(ch):
+            x = [f[c] for f in part]
+            b1, b2 = sum(x), sum(v * v for v in x)
+            rms.append(power_db(m * b2 - b1 * b1, m * m * FS2))
+            peaks.append(max(abs(v) for v in x))
+        blocks.append((k * 100, m, rms, peaks))
+        k += 1
+    return blocks
+
+
+def block_problems(lines, want):
+    if len(lines) != len(want):
+        return [f"{len(lines)} block lines, want {len(want)}"]
+    bad = []
+    for i, (kv, (start, m, rms, peaks)) in enumerate(zip(lines, want)):
+        printed = kv.get("rms_dbfs", "").split(",")
+        if (kv.get("i") != str(i) or kv.get("start_ms") != str(start) or kv.get("frames") != str(m)
+                or kv.get("peak") != ",".join(map(str, peaks)) or len(printed) != len(rms)
+                or not all(db_ok(p, w) for p, w in zip(printed, rms))):
+            bad.append(f"block {i}: {kv} want {start} {m} {[w if w is None else round(w, 2) for w in rms]} {peaks}")
+    return bad
+
+
+def read_wav(path):
+    """(channels, rate, frames) of a 44-byte-header PCM WAV file, and what is wrong with it."""
+    if not os.path.exists(path):
+        return None, "no file"
+    blob = open(path, "rb").read()
+    if len(blob) < 44:
+        return None, f"{len(blob)} bytes"
+    (riff, size, wave_id, fmt, fmt_size, tag, ch, rate, byte_rate, align, bits, data_id,
+     data_size) = struct.unpack("<4sI4s4sIHHIIHH4sI", blob[:44])
+    wrong = [name for name, ok in (
+        ("RIFF", riff == b"RIFF"), ("WAVE", wave_id == b"WAVE"), ("fmt", fmt == b"fmt " and fmt_size == 16),
+        ("PCM 16-bit", tag == 1 and bits == 16), ("block align", ch in (1, 2) and align == 2 * ch),
+        ("byte rate", byte_rate == rate * align), ("data", data_id == b"data"),
+        ("data size", data_size == len(blob) - 44 and data_size % max(align, 1) == 0),
+        ("RIFF size", size == 36 + data_size)) if not ok]
+    if wrong:
+        return None, f"wrong: {wrong}"
+    with wave.open(path, "rb") as w:  # a second reader
+        if (w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()) != (ch, 2, rate, data_size // align):
+            return None, "the wave module reads it otherwise"
+    return (ch, rate, frames_of(blob[44:], ch)), ""
+
+
+def frames_of(data, ch):
+    n = len(data) // (2 * ch)
+    s = struct.unpack(f"<{n * ch}h", data[:n * ch * 2])
+    return [tuple(s[i * ch:(i + 1) * ch]) for i in range(n)]
+
+
+def check_record(fake, work, args, mode=None, want=(0, "ok"), rate=48000, ch=1, kept=0, period=960,
+                 verdicts=None, with_file=True, timeout=60, cwd=None):
+    """One record run against the simulated card and the checks every run gets."""
+    wav_path = os.path.join(work, "rec.wav")
+    if os.path.exists(wav_path):
+        os.remove(wav_path)
+    full = ["record"] + args + (["-o", wav_path] if with_file else [])
+    rc, text, data, log = fake_run(fake, work, full, mode, timeout, cwd)
+    name = f"fake record {' '.join(args) or '(defaults)'}" + (f" [{mode}]" if mode else "")
+    check_format(name, rc, text)
+    check(f"{name}: rc {want[0]} {want[1]}", rc == want[0] and last_result(text) == want, text[-300:])
+    delivered = frames_of(data, ch)
+    got = delivered[:kept]
+    check(f"{name}: the card delivered {kept} frames or a little more (whole reads)",
+          len(delivered) >= kept and len(delivered) - kept < period, f"{len(delivered)} frames")
+    reads = [int(n) for n in re.findall(r"^READI frames=(\d+) .* -> 0$", log, re.M)]
+    if mode == "short":
+        ok = reads and max(reads) <= period and reads.count(period // 2) > 0
+    else:
+        ok = all(n == period for n in reads)
+    check(f"{name}: every read asks for one period ({period} frames)" + (" or the rest of one" if mode == "short" else ""),
+          ok and "READI_BAD" not in log, str(sorted(set(reads))))
+    calls = re.findall(r"^HW_PARAMS", log, re.M)
+    check(f"{name}: HW_PARAMS once, no DSP-refused choice",
+          len(calls) == 1 and "HW_PARAMS_AGAIN" not in log and "HW_PARAMS_BAD" not in log, str(calls))
+    if want[0] in (0, 5, 6):
+        order = [ln.split()[0] for ln in log.splitlines() if not ln.startswith("READI")]
+        check(f"{name}: refine, one hw_params, sw_params, prepare, start, reads, drop",
+              order[:2] == ["OPEN", "HW_REFINE"] and order[-5:] == ["HW_PARAMS", "SW_PARAMS", "PREPARE", "START", "DROP"]
+              and set(order[2:-5]) <= {"HW_REFINE"} and log.rstrip().split("\n")[-1].startswith("DROP"), str(order))
+        if with_file:
+            info, why = read_wav(wav_path)
+            check(f"{name}: valid WAV ({ch} ch, {rate} Hz, {kept} frames, sizes in the header right)",
+                  info is not None and info[:2] == (ch, rate) and len(info[2]) == kept, why or f"{info and info[:2]} {info and len(info[2])}")
+            check(f"{name}: the WAV samples are exactly the frames the card delivered", info is not None and info[2] == got)
+        levels = lines_of(text, "level")
+        wants = [expected_level([f[c] for f in got]) for c in range(ch)]
+        problems = [f"ch{c} {p}" for c in range(min(ch, len(levels))) for p in level_problems(levels[c], wants[c])]
+        check(f"{name}: level lines match the samples (dB within {DB_TOL})", len(levels) == ch and not problems,
+              f"{len(levels)} lines {problems[:4]}")
+        if verdicts:
+            check(f"{name}: verdict {','.join(verdicts)}", [kv.get("verdict") for kv in levels] == verdicts,
+                  str([kv.get("verdict") for kv in levels]))
+        bad = block_problems(lines_of(text, "block"), expected_blocks(got, ch, rate))
+        check(f"{name}: one block line per 100 ms with its RMS and peak", not bad, str(bad[:3]))
+    return rc, text, log
+
+
+def check_fake_record(fake, work):
+    clipped_and_silent = ["clipping", "zero"]
+    rc, text, _ = check_record(fake, work, [], kept=96000, verdicts=["clipping"])
+    check("fake record (defaults): 48000 Hz, 1 channel, 2000 ms, 20 ms periods, 4 periods, 20 blocks",
+          "AUDIOTONE request card=0 device=0 rate=48000 channels=1 ms=2000 format=S16_LE frames=96000 out='" in text
+          and "hw_refine_try attempt=1 period_frames=960 periods=4 result=ok" in text
+          and re.search(r"^AUDIOTONE hw_params .* period_frames=960 periods=4 buffer_frames=3840", text, re.M)
+          and len(lines_of(text, "block")) == 20 and "AUDIOTONE start ok" in text
+          and "AUDIOTONE read frames_read=96000 frames_kept=96000 of=96000 period_frames=960 reads=100 short_reads=0" in text
+          and "AUDIOTONE wav path=" in text and "frames=96000 bytes=192044 header=ok" in text, text[-600:])
+    blocks = lines_of(text, "block")
+    loud = [kv["i"] for kv in blocks if float(kv["rms_dbfs"]) > -25]
+    check("fake record (defaults): the loud blocks stand out (1, 4, 7, ... at about -15 dBFS, the others at about -41)",
+          loud == [str(k) for k in range(1, 20, 3)], str(loud))
+
+    rc, text, _ = check_record(fake, work, ["-n", "2", "-r", "8000", "-t", "250"], rate=8000, ch=2, kept=2000, period=160,
+                               verdicts=clipped_and_silent)
+    check("fake record stereo 8 kHz 250 ms: the last block is 50 ms, the reads go past the end and are cut",
+          [kv["frames"] for kv in lines_of(text, "block")] == ["800", "800", "400"]
+          and "frames_read=2080 frames_kept=2000 of=2000" in text and "rms_dbfs=-inf" in text, text[-600:])
+    check_record(fake, work, ["-n", "2", "-r", "44100", "-t", "1000"], rate=44100, ch=2, kept=44100, period=880,
+                 verdicts=clipped_and_silent)
+    empty = os.path.join(work, "record-cwd")
+    shutil.rmtree(empty, ignore_errors=True)
+    os.makedirs(empty)
+    rc, text, _ = check_record(fake, work, ["-r", "8000", "-t", "100"], rate=8000, kept=800, period=160,
+                               verdicts=["signal"], with_file=False, cwd=empty)
+    check("fake record without -o: out=none, no wav line, no file written",
+          "out=none" in text and "AUDIOTONE wav" not in text and os.listdir(empty) == [], str(os.listdir(empty)))
+    check_record(fake, work, ["-n", "2", "-t", "100"], "constant", ch=2, kept=4800, verdicts=["constant", "zero"])
+    rc, text, _ = check_record(fake, work, ["-t", "300"], "short", kept=14400)
+    check("fake record [short]: short reads are counted and completed", re.search(r"short_reads=[1-9]", text), text[-400:])
+    rc, text, _ = check_record(fake, work, ["-t", "100"], "smallbuf", kept=4800, period=512)
+    check("fake record [smallbuf]: the driver refuses 4 periods, the refined fallback takes 512 x 2",
+          "hw_refine_try attempt=1 period_frames=512 periods=4 result=EINVAL" in text
+          and "hw_refine_try attempt=2 period_frames=512 periods=2 result=ok" in text, text[-900:])
+
+    rc, text, _ = check_record(fake, work, ["-t", "1000"], "overrun", want=(5, "overrun"), kept=2880)
+    check("fake record [overrun]: EPIPE stops the capture; levels and file of the frames read so far",
+          "AUDIOTONE ERROR overrun errno=EPIPE frames_read=2880 of=48000" in text
+          and "AUDIOTONE level ch=0 frames=2880" in text and "frames=2880 bytes=5804 header=ok" in text, text[-600:])
+    rc, text, _ = check_record(fake, work, ["-t", "10"], "stall", want=(6, "timeout"), kept=0, verdicts=["none"], timeout=30)
+    check("fake record [stall]: timeout, an empty but valid file, levels of nothing",
+          "ERROR timeout reading frames_read=0 of=480" in text and "first_data_ms=-1" in text
+          and "rms_dbfs=-inf" in text and "frames=0 bytes=44 header=ok" in text, text[-600:])
+
+    wav_path = os.path.join(work, "rec.wav")
+    for mode, args, want, needle, name in (
+            ("nofixed", ["-t", "100"], (4, "not_supported"), "not retried", "HW_PARAMS refused: stops, no second HW_PARAMS"),
+            ("norate", [], (4, "not_supported"), "hw_supported", "rate not supported"),
+            ("busy", [], (3, "open_failed"), "errno=EBUSY", "device in use"),
+            (None, ["-d", "1"], (3, "open_failed"), "ENOENT", "no capture device")):
+        if os.path.exists(wav_path):
+            os.remove(wav_path)
+        rc, text, _, log = fake_run(fake, work, ["record"] + args + ["-o", wav_path], mode)
+        check(f"fake record {' '.join(args)} [{mode or 'ok'}]: {name}: rc {want[0]} {want[1]}, no file, no start",
+              rc == want[0] and last_result(text) == want and needle in text and not os.path.exists(wav_path)
+              and "START" not in log and "READI" not in log and len(re.findall(r"^HW_PARAMS", log, re.M)) <= 1
+              and "HW_PARAMS_AGAIN" not in log, text[-300:])
+
+    with open(wav_path, "wb") as fh:
+        fh.write(b"x" * 100000)
+    rc, text, _, _ = fake_run(fake, work, ["record", "-r", "8000", "-t", "10", "-o", wav_path])
+    info, why = read_wav(wav_path)
+    check("fake record over an existing file: replaced, not appended to (O_TRUNC)",
+          rc == 0 and os.path.getsize(wav_path) == 44 + 80 * 2 and info is not None, why)
+
+    # Refusals: nothing is opened (no OPEN in the card's log) and no file appears.
+    target = os.path.join(work, "refused.wav")
+    fifo = os.path.join(work, "record-fifo")
+    link = os.path.join(work, "record-link")
+    for p in (fifo, link):
+        if os.path.lexists(p):
+            os.remove(p)
+    os.mkfifo(fifo)
+    os.symlink("/dev/null", link)
+    bad_args = [["-r", "7999"], ["-r", "48001"], ["-n", "0"], ["-n", "3"], ["-t", "9"], ["-t", "10001"],
+                ["-c", "32"], ["-d", "64"], ["-c", "-1"], ["-t", "abc"], ["-f", "1000"], ["-a", "-20"], ["extra"]]
+    cases = [a + ["-o", target] for a in bad_args]
+    cases += [["-o", p] for p in ("/dev/null", "/dev/snd/pcmC0D0c", "/proc/self/mem", "/sys/power/state", work, fifo, link)]
+    cases += [["-o"], ["-o", ""], ["-t", "100", "-o"]]
+    for args in cases:
+        if os.path.exists(target):
+            os.remove(target)
+        rc, text, _, log = fake_run(fake, work, ["record"] + args)
+        shown = " ".join(a.replace(work, "<work>") for a in args)
+        check(f"fake record {shown}: refused, nothing opened or written",
+              rc == 2 and last_word(text) in ("refused", "usage") and "AUDIOTONE open" not in text
+              and "OPEN" not in log and not os.path.exists(target), text[-200:])
+    check("fake record: the FIFO and the symbolic link were left alone",
+          os.path.exists(fifo) and os.path.islink(link) and os.readlink(link) == "/dev/null")
+    os.remove(fifo)
+    os.remove(link)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -424,6 +697,7 @@ def main():
     check_refusals(host)
     check_plain_files(host, work)
     check_fake(fake, host, work, gen_default)
+    check_fake_record(fake, work)
     check_arm(arm, ndk, gen_default)
     print(f"CHECKS pass={results['ok']} fail={results['FAIL']} skip={results['skip']}")
     return 1 if results["FAIL"] else 0

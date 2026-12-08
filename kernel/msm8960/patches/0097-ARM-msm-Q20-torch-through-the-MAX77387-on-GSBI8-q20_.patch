@@ -1,0 +1,1193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH 97/98] ARM: msm: Q20: torch through the MAX77387 on GSBI8
+ (q20_torch=on)
+
+BB10 switches the Classic's torch over I2C only.  Its libmax77387.so
+writes a set-up sequence once (0x08 C0, 0x04-0x07 00, 0x0A-0x0C 00,
+0x10 5F, 0x11 01, 0x09 C6, 0x0D CF, 0x0E 80), then 0x06 = 0xB2 (code 25,
+101.6 mA, the 100 mA its camera service asks for) and 0x08 C0 -> F8;
+off is 0x08 = C0 and the current registers back to 0.
+
+CONFIG_Q20_TORCH (board-q20-torch.c), with q20_torch=on on the command
+line, offers LED class device "torch" (max_brightness 1: any brightness
+above 0 gives the same 101.6 mA):
+
+- the chip is written through one function, which refuses every
+  (register, value) pair but BB10's: 0x08 C0/F8, 0x06 00/B2, 0x07 00,
+  0x0A 00, 0x0B 00, 0x0C 00, 0x10 5F, 0x11 01, 0x09 C6, 0x0D CF, and
+  0x0E 7C.  The flash current registers 0x04/0x05 are never written
+  (they must read 0, or the torch is refused), nor are the flash
+  trigger bits of 0x08;
+- the chip's torch timer: BB10 leaves it disabled (0x0E = 0x80, bit 7).
+  0x7C selects the one-shot timer at 22536 ms, the longest the chip has
+  (MAX77387 datasheet 19-6282 Rev 0, Table 16).  While lit the torch is
+  re-triggered every 15 s (0x08 C0 then F8, BB10's values; datasheet
+  p.70), so it can stay on, and when Linux stops (panic, hang, a reset
+  that leaves the chip powered) the chip ends it at most 22.5 s after
+  the last re-trigger;
+- a software limit: an hrtimer switches off after limit_s seconds
+  (sysfs, 1-300, default 300; a brightness write does not extend it);
+- switching on is refused, with the reason logged, when LVS4 (the
+  chip's supply, PMIC 0x066 read over SSBI) is off, the battery is at
+  5 % or less, overheating or at 45 C or more, the SoC is at the warm
+  level, the battery or SoC reading is missing (q20_batt=on and
+  q20_thermal=ro|on are needed), CHIP_ID1 is not 0x91, 0x04/0x05 are
+  not 0, or STATUS1 shows a fault on two reads;
+- while lit, every 15 s: those conditions again, STATUS1 (a fault
+  switches off and refuses until reboot), STATUS2 DONE and 0x08/0x06;
+- off at suspend, reboot and power off, through I2C in process
+  context.  The panic notifier only logs: i2c-qup needs interrupts and
+  a mutex, so there the chip timer ends the torch.
+
+At boot only reads are made (LVS4, the GSBI8 checks, the chip's
+registers 0x00-0x0E, 0x10, 0x11), except 0x08 = 0xC0 when 0x08 holds a
+trigger at the handoff.  The set-up is written at the first switch-on
+and read back.  /proc/q20_torch (root) shows the state and counters;
+"chiptimer" lights the torch once without re-triggers, so that the
+chip's timer must end it.
+
+board-q20-batt.c gets q20_thermal_soc_level() for the SoC check, built
+only with CONFIG_Q20_TORCH.  Only the test configuration can select the
+option.
+---
+ arch/arm/mach-msm/Kconfig           |   25 +
+ arch/arm/mach-msm/Makefile          |    1 +
+ arch/arm/mach-msm/board-q20-batt.c  |   21 +
+ arch/arm/mach-msm/board-q20-torch.c | 1046 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 1093 insertions(+)
+ create mode 100644 arch/arm/mach-msm/board-q20-torch.c
+
+diff --git a/arch/arm/mach-msm/Kconfig b/arch/arm/mach-msm/Kconfig
+index 071a63f..ba8d3e7 100644
+--- a/arch/arm/mach-msm/Kconfig
++++ b/arch/arm/mach-msm/Kconfig
+@@ -1504,6 +1504,31 @@ config Q20_GSBI8_I2C
+ 	  driven.  The NFC controller on the same bus gets no driver.
+ 	  Selected by Q20_TORCH.
+ 
++config Q20_TORCH
++	bool "Q20: torch through the MAX77387 on GSBI8 (test aid)"
++	depends on INITRAMFS_SOURCE="/src/q20-initramfs-test/initramfs.list"
++	depends on MACH_BB_CLASSIC && ARCH_MSM8960 && I2C_QUP && MSM_SSBI
++	depends on LEDS_CLASS && Q20_BATT
++	select Q20_GSBI8_I2C
++	help
++	  Builds board-q20-torch.c.  With q20_torch=on on the command line:
++	  LED class device "torch" for the MAX77387 flash and torch driver
++	  at 0x4A on GSBI8, with BB10's register values only (torch at
++	  101.6 mA, BB10's 100 mA, whatever the brightness), plus the chip's
++	  own torch timer (one-shot 22.5 s, re-triggered while lit).  The
++	  flash current registers and the flash trigger bits are never
++	  written; no pin, PMIC register, regulator or RPM request is
++	  touched (LVS4 is read over SSBI).
++
++	  Off after limit_s seconds (default and maximum 300), on suspend,
++	  reboot and power off; the chip's timer ends it when Linux stops.
++	  Refuses with LVS4 off, the battery at 5 % or less, overheating or
++	  at 45 C or more, the SoC warm, or without the battery and SoC
++	  readings of board-q20-batt.c (q20_batt=on, q20_thermal=ro|on).
++	  /proc/q20_torch (root) shows the state.  For bringing up the
++	  torch only: visible only with the test initramfs built in.  See
++	  arch/arm/mach-msm/board-q20-torch.c.
++
+ endif
+ 
+ config MSM_STACKED_MEMORY
+diff --git a/arch/arm/mach-msm/Makefile b/arch/arm/mach-msm/Makefile
+index a29ea34..099bbee 100644
+--- a/arch/arm/mach-msm/Makefile
++++ b/arch/arm/mach-msm/Makefile
+@@ -359,6 +359,7 @@ obj-$(CONFIG_Q20_BT) += board-q20-bt.o
+ obj-$(CONFIG_Q20_AUDIO_PROBE) += board-q20-audio.o
+ obj-$(CONFIG_Q20_IDLE) += board-q20-idle.o
+ obj-$(CONFIG_Q20_GSBI8_I2C) += board-q20-gsbi8.o
++obj-$(CONFIG_Q20_TORCH) += board-q20-torch.o
+ 
+ CFLAGS_msm_vibrator.o += -Idrivers/staging/android
+ CFLAGS_board-9615.o += -Idrivers/usb/gadget
+diff --git a/arch/arm/mach-msm/board-q20-batt.c b/arch/arm/mach-msm/board-q20-batt.c
+index c5cffce..c3b0102 100644
+--- a/arch/arm/mach-msm/board-q20-batt.c
++++ b/arch/arm/mach-msm/board-q20-batt.c
+@@ -1856,6 +1856,27 @@ static void q20t_act(void)
+ 	q20b_shutdown_overdue();
+ }
+ 
++#ifdef CONFIG_Q20_TORCH
++/*
++ * For board-q20-torch.c, which does not light the torch on a warm SoC: the
++ * SoC's thermal level (0 normal, 1 warm: 75 C, or 65 C uncalibrated, 2 hot,
++ * ...), or -ENODATA when q20_thermal is off or there is no valid reading.
++ * Reads only this file's state.
++ */
++int q20_thermal_soc_level(void)
++{
++	int lvl;
++
++	mutex_lock(&q20b_lock);
++	if (q20t_mode == Q20T_OFF || !q20t.reads || q20t.max_mdeg == INT_MIN)
++		lvl = -ENODATA;
++	else
++		lvl = q20t_soc.level;
++	mutex_unlock(&q20b_lock);
++	return lvl;
++}
++#endif
++
+ /* ======================================================================== */
+ /* The poll                                                                  */
+ /* ======================================================================== */
+diff --git a/arch/arm/mach-msm/board-q20-torch.c b/arch/arm/mach-msm/board-q20-torch.c
+new file mode 100644
+index 0000000..ecd1247
+--- /dev/null
++++ b/arch/arm/mach-msm/board-q20-torch.c
+@@ -0,0 +1,1046 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright The bb2droid Authors */
++/*
++ * BlackBerry Classic (Q20): the torch, through the Maxim MAX77387 flash and
++ * torch LED driver at 7-bit 0x4A on GSBI8 (CONFIG_Q20_TORCH, test
++ * configuration only).
++ *
++ *   q20_torch=off   (default) nothing is read or written
++ *   q20_torch=on    LED class device "torch" (/sys/class/leds/torch)
++ *
++ * BB10 (libmax77387.so, /dev/i2c8 at 400 kHz) drives the torch over I2C
++ * only: no pin and no PMIC register takes part.  Its open sequence writes
++ *   0x08=C0 0x04=00 0x06=00 0x05=00 0x07=00 0x0A=00 0x0B=00 0x0C=00
++ *   0x10=5F 0x11=01 0x09=C6 0x0D=CF 0x0E=80
++ * its torch is 0x06 = 0x80 | code << 1 and then 0x08 C0 -> F8, at most
++ * 100 mA (code 25, 0x06 = 0xB2), and its off is 0x08 = C0, then 0x04, 0x05,
++ * 0x06 = 0.
++ *
++ * Register meanings below are from the MAX77387 datasheet (Maxim 19-6282
++ * Rev 0, 7/12): 0x00 CHIP_ID1 (0x91), 0x02 STATUS1 (faults, cleared on
++ * read), 0x03 STATUS2 (B6 DONE, B0 nRESET, cleared on read and by a new
++ * event), 0x04/0x05 IFLASH1/2, 0x06 ITORCH1 (B7 enable, B6:B1 DAC code,
++ * 3.90625 mA x (code + 1), B0 0 = DAC), 0x08 MODE_SEL (B5:B3 TORCH_MODE,
++ * 111 = on regardless of the inputs; B2:B0 FLASH_MODE), 0x0C TORCH_RAMP_SEL
++ * (0x00: 16.4 ms full-scale ramps), 0x0E TORCH_TMR_CNTL (Table 16: B7 0 =
++ * one-shot timer, 1 = timer disabled; B6:B2 duration, 11111 = 22536 ms,
++ * the longest there is).
++ *
++ * This file writes the chip only through q20_torch_wr(), which refuses
++ * every (register, value) pair not in this list:
++ *   0x08 MODE_SEL       0xC0 (off) or 0xF8 (torch on by I2C, FLASH_MODE 000)
++ *   0x06 ITORCH1        0x00 or 0xB2 (code 25 = 101.6 mA, BB10's 100 mA, DAC)
++ *   0x07 0x00, 0x0A 0x00, 0x0B 0x00, 0x0C 0x00, 0x10 0x5F, 0x11 0x01,
++ *   0x09 0xC6, 0x0D 0xCF  BB10's set-up values
++ *   0x0E TORCH_TMR_CNTL 0x7C: one-shot torch timer of 22.5 s.  BB10 writes
++ *                       0x80 (no timer); this is the one deliberate
++ *                       difference from BB10 (decision of 2026-12-09).
++ * Never written: the flash current registers 0x04/0x05 (they must read 0, or
++ * the torch is refused), the FLASH_MODE bits 2:0 of 0x08, 0x07 with anything
++ * but 0, any other register.  No TLMM register (TLMM 3 FLASHEN and TLMM 91
++ * stay as BB10 left them), no PMIC register, no regulator and no RPM request.
++ *
++ * The chip timer is one-shot only, so a torch meant to stay on longer is
++ * re-triggered while it is lit (datasheet p.70: TORCH_MODE 000, then 111):
++ * every 15 s 0x08 = 0xC0 then 0xF8, BB10's two values.  If Linux stops
++ * (panic, hang, a watchdog reset that leaves the chip powered) the
++ * re-trigger stops and the chip ends the torch at most 22.5 s after the
++ * last one.  Each re-trigger is an end and a new start of the event; with
++ * the 16.4 ms full-scale ramps the dip lasts a few ms.
++ *
++ * Switching on (brightness > 0; every value gives the same 101.6 mA, and
++ * max_brightness is 1) is refused, and logged, unless:
++ *   - LVS4 (the chip's supply; PMIC 0x066 bit 7 over SSBI, read only) is on;
++ *   - the battery reading of board-q20-batt.c (q20_batt=on) exists, the
++ *     capacity is above 5 %, its health is not "overheat" and its
++ *     temperature is below 45.0 C (without q20_batt=...,adc that is the
++ *     gauge's copy of BB10's last reading: it can only refuse);
++ *   - the SoC reading of board-q20-batt.c (q20_thermal=ro or on) exists and
++ *     its level is normal (below 75 C, or 65 C uncalibrated);
++ *   - CHIP_ID1 reads 0x91, 0x04 and 0x05 read 0, and STATUS1 does not show a
++ *     fault on two reads in a row; no fault was seen while lit since boot.
++ * BB10's set-up (above, without 0x04/0x05, with 0x0E = 0x7C) is written when
++ * the torch is off, before the first switch-on and again whenever 0x08,
++ * 0x0E or 0x10 or STATUS2 nRESET say the chip lost it, and read back.
++ *
++ * Off, in the order it is relied on:
++ *   1. brightness 0;
++ *   2. the software limit: an hrtimer limit_s seconds after the switch-on
++ *      (default and maximum 300; /sys/class/leds/torch/limit_s takes 1-300,
++ *      a lower value acts at once); a brightness write while lit does not
++ *      extend it;
++ *   3. every 15 s while lit, before the re-trigger: the conditions above
++ *      again, STATUS1 (a fault switches off and refuses until reboot),
++ *      STATUS2 DONE and 0x08/0x06 (the chip ended the event by itself);
++ *   4. suspend (PM notifier), reboot and power off (reboot notifier),
++ *      in process context through I2C;
++ *   5. the chip's own timer, 22.5 s after the last re-trigger, for every
++ *      case where Linux cannot write: panic (the panic notifier only logs:
++ *      i2c-qup needs interrupts and a mutex), emergency restart, a hang.
++ * After an off 0x08 and 0x06 are read again a second later and the off is
++ * written again (up to 10 times) if they do not read 0xC0 and 0x00.
++ *
++ * At boot (q20_torch=on): LVS4 is read, board-q20-gsbi8.c checks GSBI8 and
++ * registers it, 0x4A is claimed (i2c-dev refuses it without
++ * I2C_SLAVE_FORCE) and 0x00-0x0E, 0x10, 0x11 are read and logged.  Nothing
++ * is written then, except 0x08 = 0xC0 when 0x08 holds any trigger at the
++ * handoff (torch or flash armed or on).
++ *
++ * /proc/q20_torch (root): state, bus, registers at boot, counters; "read"
++ * reads the registers again; "chiptimer" switches on once without
++ * re-triggers, so that the chip's timer must end the torch after 22.5 s
++ * (checked at 25 s, then switched off by this file in any case).
++ *
++ * One log line per change, rate limited.  Hidden unless the test initramfs
++ * is built in.
++ */
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/device.h>
++#include <linux/platform_device.h>
++#include <linux/err.h>
++#include <linux/string.h>
++#include <linux/mutex.h>
++#include <linux/spinlock.h>
++#include <linux/hrtimer.h>
++#include <linux/ktime.h>
++#include <linux/workqueue.h>
++#include <linux/jiffies.h>
++#include <linux/ratelimit.h>
++#include <linux/notifier.h>
++#include <linux/reboot.h>
++#include <linux/suspend.h>
++#include <linux/i2c.h>
++#include <linux/leds.h>
++#include <linux/power_supply.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/uaccess.h>
++#include <linux/msm_ssbi.h>
++
++#include <asm/mach-types.h>
++#include <mach/q20_rails.h>
++
++#include "board-q20-gsbi8.h"
++
++/* board-q20-batt.c: SoC thermal level, -ENODATA without a reading. */
++extern int q20_thermal_soc_level(void);
++
++#define Q20_TORCH_ADDR		0x4A
++
++#define MX_CHIP_ID1		0x00
++#define MX_STATUS1		0x02
++#define MX_STATUS2		0x03
++#define MX_IFLASH1		0x04
++#define MX_IFLASH2		0x05
++#define MX_ITORCH1		0x06
++#define MX_ITORCH2		0x07
++#define MX_MODE_SEL		0x08
++#define MX_TX1_MASK		0x09
++#define MX_TX2_MASK		0x0A
++#define MX_FLASH_RAMP		0x0B
++#define MX_TORCH_RAMP		0x0C
++#define MX_FLASH_TMR		0x0D
++#define MX_TORCH_TMR		0x0E
++#define MX_MAXFLASH1		0x10
++#define MX_MAXFLASH2		0x11
++
++#define MX_CHIP_ID1_MAX77387	0x91
++#define MX_MODE_OFF		0xC0	/* both input pull-downs, TORCH_MODE 000, FLASH_MODE 000 */
++#define MX_MODE_TORCH		0xF8	/* TORCH_MODE 111: on by I2C; FLASH_MODE 000 */
++#define MX_MODE_FLASH		0x07	/* FLASH_MODE: never set */
++#define MX_MODE_TRIGGERS	0x3F	/* TORCH_MODE and FLASH_MODE */
++#define MX_TORCH_CODE		25	/* 3.90625 mA x 26 = 101.6 mA */
++#define MX_ITORCH_ON		(0x80 | (MX_TORCH_CODE << 1))	/* 0xB2, DAC */
++#define MX_TORCH_TMR_VAL	0x7C	/* one-shot, TORCH_TMR 11111 */
++#define MX_TORCH_TMR_MS		22536
++#define MX_MAXFLASH1_BB10	0x5F	/* BB10's "still set up" marker */
++#define MX_STATUS2_DONE		BIT(6)
++#define MX_STATUS2_NRESET	BIT(0)
++
++#define Q20_TORCH_LIMIT_MAX_S	300
++#define Q20_TORCH_REARM_MS	15000	/* re-trigger, 7.5 s inside the chip timer */
++#define Q20_TORCH_CHIPTEST_MS	25000
++#define Q20_TORCH_CHECK_MS	1000
++#define Q20_TORCH_RESCUE_MAX	10
++#define Q20_TORCH_BATT_MIN_PCT	5	/* refused at or below */
++#define Q20_TORCH_BATT_MAX_DC	450	/* 45.0 C: refused at or above */
++
++#define Q20_TORCH_PM_LVS4	0x066	/* pm8921-core.c regulator_data 8921_lvs4 */
++#define Q20_TORCH_PM_LVS4_EN	BIT(7)	/* VS_ENABLE */
++
++static bool q20_torch_enabled;
++
++static int __init q20_torch_setup(char *p)
++{
++	if (p && !strcmp(p, "on"))
++		q20_torch_enabled = true;
++	else if (p && !strcmp(p, "off"))
++		q20_torch_enabled = false;
++	else
++		pr_warn("q20: torch: q20_torch=%s ignored: off or on\n", p ? p : "");
++	return 0;
++}
++early_param("q20_torch", q20_torch_setup);
++
++/* ======================================================================== */
++/* State                                                                    */
++/* ======================================================================== */
++
++static DEFINE_MUTEX(q20_torch_lock);		/* the chip and everything below */
++static DEFINE_SPINLOCK(q20_torch_req_lock);	/* the three request flags */
++static bool q20_torch_want, q20_torch_expired, q20_torch_chiptest_req;
++
++static struct i2c_client *q20_torch_client;
++static struct workqueue_struct *q20_torch_wq;
++static struct hrtimer q20_torch_timer;
++static struct led_classdev q20_torch_cdev;
++static bool q20_torch_registered;
++
++static bool q20_torch_lit;		/* 0x08 = 0xF8 and 0x06 = 0xB2 read back */
++static bool q20_torch_ready;		/* the set-up written and read back */
++static bool q20_torch_stuck;		/* an off not read back yet */
++static bool q20_torch_faulted;		/* STATUS1 fault while lit: until reboot */
++static bool q20_torch_chiptest;		/* this switch-on is not re-triggered */
++static bool q20_torch_dead;		/* reboot or power off under way */
++static bool q20_torch_asleep;		/* between suspend prepare and post */
++static int q20_torch_limit_s = Q20_TORCH_LIMIT_MAX_S;
++static int q20_torch_rescues;
++static ktime_t q20_torch_since, q20_torch_trigger;
++static int q20_torch_lvs4_seen = -1;
++static u8 q20_torch_s1, q20_torch_s2;	/* STATUS1/2 at the last look */
++static char q20_torch_state[96] = "off (q20_torch=on to use the torch)";
++static char q20_torch_why[112] = "-";
++
++/* Registers read at boot and on "read": 0x00-0x0E, 0x10, 0x11. */
++static const u8 q20_torch_dump_regs[] = {
++	0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
++	0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x10, 0x11,
++};
++static char q20_torch_boot_dump[160] = "-", q20_torch_last_dump[160] = "-";
++
++static struct {
++	unsigned long ons, offs, refused, limit_offs, rearms, chip_ended, faults;
++	unsigned long setups, reads, writes, bus_errors, refused_writes;
++	unsigned long verify_fail, rescued, suspend, log_dropped;
++} q20_torch_st;
++
++static void q20_torch_work_fn(struct work_struct *work);
++static void q20_torch_watch_fn(struct work_struct *work);
++static DECLARE_WORK(q20_torch_work, q20_torch_work_fn);
++static DECLARE_DELAYED_WORK(q20_torch_watch, q20_torch_watch_fn);
++
++static DEFINE_RATELIMIT_STATE(q20_torch_rs, 10 * HZ, 12);
++#define q20_torch_log(fmt, ...)						\
++	do {								\
++		if (__ratelimit(&q20_torch_rs))				\
++			pr_info("q20: torch: " fmt "\n", ##__VA_ARGS__);	\
++		else							\
++			q20_torch_st.log_dropped++;			\
++	} while (0)
++
++/* ======================================================================== */
++/* The chip                                                                 */
++/* ======================================================================== */
++
++struct q20_torch_reg {
++	u8 reg, val;
++};
++
++/* Every write this file may make. */
++static const struct q20_torch_reg q20_torch_allowed[] = {
++	{ MX_MODE_SEL, MX_MODE_OFF }, { MX_MODE_SEL, MX_MODE_TORCH },
++	{ MX_ITORCH1, 0x00 }, { MX_ITORCH1, MX_ITORCH_ON },
++	{ MX_ITORCH2, 0x00 }, { MX_TX2_MASK, 0x00 }, { MX_FLASH_RAMP, 0x00 },
++	{ MX_TORCH_RAMP, 0x00 }, { MX_MAXFLASH1, MX_MAXFLASH1_BB10 },
++	{ MX_MAXFLASH2, 0x01 }, { MX_TX1_MASK, 0xC6 }, { MX_FLASH_TMR, 0xCF },
++	{ MX_TORCH_TMR, MX_TORCH_TMR_VAL },
++};
++
++/* BB10's flashLed_open order without 0x04/0x05, with the torch timer. */
++static const struct q20_torch_reg q20_torch_setup_seq[] = {
++	{ MX_MODE_SEL, MX_MODE_OFF }, { MX_ITORCH1, 0x00 }, { MX_ITORCH2, 0x00 },
++	{ MX_TX2_MASK, 0x00 }, { MX_FLASH_RAMP, 0x00 }, { MX_TORCH_RAMP, 0x00 },
++	{ MX_MAXFLASH1, MX_MAXFLASH1_BB10 }, { MX_MAXFLASH2, 0x01 },
++	{ MX_TX1_MASK, 0xC6 }, { MX_FLASH_TMR, 0xCF },
++	{ MX_TORCH_TMR, MX_TORCH_TMR_VAL },
++};
++
++static int q20_torch_rd(u8 reg, u8 *val)
++{
++	struct i2c_msg msg[2] = {
++		{ .addr = Q20_TORCH_ADDR, .len = 1, .buf = &reg },
++		{ .addr = Q20_TORCH_ADDR, .flags = I2C_M_RD, .len = 1, .buf = val },
++	};
++	int rc = i2c_transfer(q20_torch_client->adapter, msg, 2);
++
++	q20_torch_st.reads++;
++	if (rc == 2)
++		return 0;
++	q20_torch_st.bus_errors++;
++	return rc < 0 ? rc : -EIO;
++}
++
++/* The only write of this file to the chip. */
++static int q20_torch_wr(u8 reg, u8 val)
++{
++	u8 buf[2] = { reg, val };
++	struct i2c_msg msg = { .addr = Q20_TORCH_ADDR, .len = 2, .buf = buf };
++	int i, rc;
++
++	for (i = 0; i < ARRAY_SIZE(q20_torch_allowed); i++)
++		if (q20_torch_allowed[i].reg == reg && q20_torch_allowed[i].val == val)
++			break;
++	if (i == ARRAY_SIZE(q20_torch_allowed) || reg == MX_IFLASH1 ||
++	    reg == MX_IFLASH2 || (reg == MX_MODE_SEL && (val & MX_MODE_FLASH))) {
++		q20_torch_st.refused_writes++;
++		pr_err_ratelimited("q20: torch: write 0x%02x = 0x%02x refused (not on this file's list)\n",
++				   reg, val);
++		return -EPERM;
++	}
++	rc = i2c_transfer(q20_torch_client->adapter, &msg, 1);
++	q20_torch_st.writes++;
++	if (rc == 1)
++		return 0;
++	q20_torch_st.bus_errors++;
++	return rc < 0 ? rc : -EIO;
++}
++
++/* "00=91 01=.. ..." of q20_torch_dump_regs; "--" for a failed read.  Returns the first error. */
++static int q20_torch_dump(char *out, size_t len, u8 *id)
++{
++	int i, n = 0, rc, first = 0;
++	u8 v;
++
++	for (i = 0; i < ARRAY_SIZE(q20_torch_dump_regs); i++) {
++		v = 0;
++		rc = q20_torch_rd(q20_torch_dump_regs[i], &v);
++		if (rc && !first)
++			first = rc;
++		if (!rc && q20_torch_dump_regs[i] == MX_CHIP_ID1 && id)
++			*id = v;
++		if (rc)
++			n += scnprintf(out + n, len - n, "%02x=-- ", q20_torch_dump_regs[i]);
++		else
++			n += scnprintf(out + n, len - n, "%02x=%02x ", q20_torch_dump_regs[i], v);
++	}
++	if (n)
++		out[n - 1] = 0;
++	return first;
++}
++
++/* ======================================================================== */
++/* Conditions                                                               */
++/* ======================================================================== */
++
++static __printf(1, 2) bool q20_torch_no(const char *fmt, ...)
++{
++	va_list ap;
++
++	va_start(ap, fmt);
++	vsnprintf(q20_torch_why, sizeof(q20_torch_why), fmt, ap);
++	va_end(ap);
++	return false;
++}
++
++/* PMIC 0x066 (LVS4 control) over the SSBI bus of board-q20-tft.c; read only. */
++static int q20_torch_lvs4(u8 *ctrl)
++{
++	struct device *d = q20_rails_ssbi_get();
++	u8 model = 0;
++	int rc;
++
++	if (!d)
++		return -ENODEV;
++	rc = msm_ssbi_read(d, Q20_PM_MODEL, &model, 1);
++	if (!rc && model != Q20_PM_MODEL_PM8922)
++		rc = -EIO;
++	if (!rc)
++		rc = msm_ssbi_read(d, Q20_TORCH_PM_LVS4, ctrl, 1);
++	put_device(d);
++	q20_torch_lvs4_seen = rc ? -1 : *ctrl;
++	return rc;
++}
++
++static struct power_supply *q20_torch_batt;
++
++static int q20_torch_batt_prop(enum power_supply_property p, int *v)
++{
++	union power_supply_propval val;
++	int rc;
++
++	if (!q20_torch_batt)
++		q20_torch_batt = power_supply_get_by_name("battery");
++	if (!q20_torch_batt || !q20_torch_batt->get_property)
++		return -ENODEV;
++	rc = q20_torch_batt->get_property(q20_torch_batt, p, &val);
++	if (!rc)
++		*v = val.intval;
++	return rc;
++}
++
++/* LVS4, battery and SoC; false with the reason in q20_torch_why.  Lock held. */
++static bool q20_torch_conditions(void)
++{
++	int cap = 0, health = 0, temp = 0, lvl;
++	u8 lvs4 = 0;
++	int rc;
++
++	if (q20_torch_dead)
++		return q20_torch_no("reboot or power off under way");
++	if (q20_torch_asleep)
++		return q20_torch_no("suspend under way");
++	if (q20_torch_faulted)
++		return q20_torch_no("a chip fault was seen while lit (until reboot)");
++	rc = q20_torch_lvs4(&lvs4);
++	if (rc)
++		return q20_torch_no("LVS4 not read (PMIC over SSBI: %d)", rc);
++	if (!(lvs4 & Q20_TORCH_PM_LVS4_EN))
++		return q20_torch_no("LVS4 off (PMIC 0x066 = 0x%02x)", lvs4);
++	if (q20_torch_batt_prop(POWER_SUPPLY_PROP_CAPACITY, &cap))
++		return q20_torch_no("no battery reading (q20_batt=on)");
++	if (cap <= Q20_TORCH_BATT_MIN_PCT)
++		return q20_torch_no("battery at %d %%", cap);
++	if (!q20_torch_batt_prop(POWER_SUPPLY_PROP_HEALTH, &health) &&
++	    health == POWER_SUPPLY_HEALTH_OVERHEAT)
++		return q20_torch_no("battery health: overheat");
++	if (!q20_torch_batt_prop(POWER_SUPPLY_PROP_TEMP, &temp) &&
++	    temp >= Q20_TORCH_BATT_MAX_DC)
++		return q20_torch_no("battery at %d.%d C", temp / 10, temp % 10);
++	lvl = q20_thermal_soc_level();
++	if (lvl < 0)
++		return q20_torch_no("no SoC temperature (q20_thermal=ro or on)");
++	if (lvl > 0)
++		return q20_torch_no("SoC thermal level %d (warm or above)", lvl);
++	return true;
++}
++
++/*
++ * The chip answers, is a MAX77387, has no flash current set and no
++ * lasting fault, and holds the set-up (written now if not).  The torch is
++ * off when this is called.  Lock held.
++ */
++static bool q20_torch_chip_ok(void)
++{
++	u8 id = 0, f1 = 0xff, f2 = 0xff, s1 = 0, s2 = 0, mode = 0, tt = 0, mf = 0, v;
++	int i, rc;
++
++	if (q20_torch_rd(MX_CHIP_ID1, &id))
++		return q20_torch_no("no answer at 0x4a");
++	if (id != MX_CHIP_ID1_MAX77387)
++		return q20_torch_no("CHIP_ID1 0x%02x, not 0x91", id);
++	rc = q20_torch_rd(MX_IFLASH1, &f1);
++	if (!rc)
++		rc = q20_torch_rd(MX_IFLASH2, &f2);
++	if (rc)
++		return q20_torch_no("flash current registers not read (%d)", rc);
++	if (f1 || f2)
++		return q20_torch_no("flash current 0x04 0x%02x 0x05 0x%02x, not 0 (never written here)",
++				    f1, f2);
++	/* Datasheet: read STATUS1 before a torch event (a pending fault clears TORCH1_EN). */
++	rc = q20_torch_rd(MX_STATUS1, &s1);
++	if (!rc)
++		rc = q20_torch_rd(MX_STATUS2, &s2);
++	if (!rc && s1)
++		rc = q20_torch_rd(MX_STATUS1, &s1);
++	if (rc)
++		return q20_torch_no("status not read (%d)", rc);
++	if (s1)
++		return q20_torch_no("STATUS1 0x%02x on two reads (fault)", s1);
++	rc = q20_torch_rd(MX_MODE_SEL, &mode);
++	if (!rc)
++		rc = q20_torch_rd(MX_TORCH_TMR, &tt);
++	if (!rc)
++		rc = q20_torch_rd(MX_MAXFLASH1, &mf);
++	if (rc)
++		return q20_torch_no("set-up not read (%d)", rc);
++	if (q20_torch_ready && mode == MX_MODE_OFF && tt == MX_TORCH_TMR_VAL &&
++	    mf == MX_MAXFLASH1_BB10 && !(s2 & MX_STATUS2_NRESET))
++		return true;
++
++	q20_torch_ready = false;
++	for (i = 0; i < ARRAY_SIZE(q20_torch_setup_seq); i++) {
++		rc = q20_torch_wr(q20_torch_setup_seq[i].reg, q20_torch_setup_seq[i].val);
++		if (rc)
++			return q20_torch_no("set-up write 0x%02x failed (%d)",
++					    q20_torch_setup_seq[i].reg, rc);
++	}
++	for (i = 0; i < ARRAY_SIZE(q20_torch_setup_seq); i++) {
++		v = 0;
++		rc = q20_torch_rd(q20_torch_setup_seq[i].reg, &v);
++		if (rc || v != q20_torch_setup_seq[i].val) {
++			q20_torch_st.verify_fail++;
++			return q20_torch_no("set-up 0x%02x reads %s0x%02x, not 0x%02x",
++					    q20_torch_setup_seq[i].reg, rc ? "-- " : "",
++					    v, q20_torch_setup_seq[i].val);
++		}
++	}
++	q20_torch_ready = true;
++	q20_torch_st.setups++;
++	q20_torch_log("set-up written and read back (BB10's values without 0x04/0x05; 0x0e = 0x%02x: chip timer one-shot %d ms; found 0x08 0x%02x 0x0e 0x%02x 0x10 0x%02x STATUS2 0x%02x)",
++		      MX_TORCH_TMR_VAL, MX_TORCH_TMR_MS, mode, tt, mf, s2);
++	return true;
++}
++
++/* ======================================================================== */
++/* On and off                                                               */
++/* ======================================================================== */
++
++static void q20_torch_report_off(void)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&q20_torch_req_lock, flags);
++	q20_torch_want = false;
++	spin_unlock_irqrestore(&q20_torch_req_lock, flags);
++	q20_torch_cdev.brightness = LED_OFF;
++}
++
++/* 0x08 = 0xC0, 0x06 = 0x00, read back; three tries.  Lock held. */
++static int q20_torch_dark(const char *reason)
++{
++	bool was = q20_torch_lit;
++	u8 mode = 0xff, cur = 0xff, s1 = 0, s2 = 0;
++	int i, rc = -EIO;
++
++	hrtimer_cancel(&q20_torch_timer);
++	for (i = 0; i < 3; i++) {
++		rc = q20_torch_wr(MX_MODE_SEL, MX_MODE_OFF);
++		if (!rc)
++			rc = q20_torch_wr(MX_ITORCH1, 0x00);
++		if (!rc)
++			rc = q20_torch_rd(MX_MODE_SEL, &mode);
++		if (!rc)
++			rc = q20_torch_rd(MX_ITORCH1, &cur);
++		if (!rc && mode == MX_MODE_OFF && cur == 0x00)
++			break;
++		q20_torch_st.verify_fail++;
++		if (!rc)
++			rc = -EIO;
++	}
++	q20_torch_rd(MX_STATUS1, &s1);
++	q20_torch_rd(MX_STATUS2, &s2);
++	q20_torch_s1 = s1;
++	q20_torch_s2 = s2;
++	q20_torch_lit = false;
++	q20_torch_chiptest = false;
++	q20_torch_stuck = rc != 0;
++	q20_torch_report_off();
++	if (was)
++		q20_torch_st.offs++;
++	if (rc)
++		pr_err_ratelimited("q20: torch: off (%s) NOT confirmed (%d): 0x08 0x%02x 0x06 0x%02x; written again in 1 s, the chip timer ends it within %d ms\n",
++				   reason, rc, mode, cur, MX_TORCH_TMR_MS);
++	else
++		q20_torch_log("off (%s)%s%lld ms; STATUS1 0x%02x STATUS2 0x%02x", reason,
++			      was ? " after " : ", was not lit; ",
++			      was ? ktime_to_ms(ktime_sub(ktime_get(), q20_torch_since)) : 0LL,
++			      s1, s2);
++	snprintf(q20_torch_state, sizeof(q20_torch_state), "off (%s)%s", reason,
++		 rc ? ", NOT confirmed" : "");
++	/* The second look, in place of a pending re-trigger (not waited for: it takes the lock). */
++	if (!q20_torch_asleep && !q20_torch_dead) {
++		q20_torch_rescues = 0;
++		cancel_delayed_work(&q20_torch_watch);
++		queue_delayed_work(q20_torch_wq, &q20_torch_watch,
++				   msecs_to_jiffies(Q20_TORCH_CHECK_MS));
++	}
++	return rc;
++}
++
++/* Lock held; the torch is off. */
++static void q20_torch_light(bool chiptest)
++{
++	u8 mode = 0, cur = 0;
++	int rc;
++
++	if (!q20_torch_conditions() || !q20_torch_chip_ok()) {
++		q20_torch_st.refused++;
++		q20_torch_report_off();
++		q20_torch_log("refused: %s", q20_torch_why);
++		snprintf(q20_torch_state, sizeof(q20_torch_state), "off (refused)");
++		return;
++	}
++	rc = q20_torch_wr(MX_ITORCH1, MX_ITORCH_ON);
++	if (!rc)
++		rc = q20_torch_wr(MX_MODE_SEL, MX_MODE_TORCH);
++	if (!rc)
++		rc = q20_torch_rd(MX_MODE_SEL, &mode);
++	if (!rc)
++		rc = q20_torch_rd(MX_ITORCH1, &cur);
++	if (rc || mode != MX_MODE_TORCH || cur != MX_ITORCH_ON) {
++		q20_torch_st.refused++;
++		q20_torch_st.verify_fail++;
++		snprintf(q20_torch_why, sizeof(q20_torch_why),
++			 "switch-on not read back (%d): 0x08 0x%02x 0x06 0x%02x", rc, mode, cur);
++		q20_torch_log("refused: %s", q20_torch_why);
++		q20_torch_dark("switch-on not confirmed");
++		return;
++	}
++	q20_torch_lit = true;
++	q20_torch_chiptest = chiptest;
++	q20_torch_since = ktime_get();
++	q20_torch_trigger = q20_torch_since;
++	q20_torch_st.ons++;
++	q20_torch_cdev.brightness = 1;
++	hrtimer_start(&q20_torch_timer, ktime_set(q20_torch_limit_s, 0), HRTIMER_MODE_REL);
++	queue_delayed_work(q20_torch_wq, &q20_torch_watch,
++			   msecs_to_jiffies(chiptest ? Q20_TORCH_CHIPTEST_MS : Q20_TORCH_REARM_MS));
++	if (chiptest)
++		q20_torch_log("on for the chip timer test: 0x06 0x%02x (101.6 mA) 0x08 0x%02x, no re-trigger: the chip must end it after %d ms",
++			      cur, mode, MX_TORCH_TMR_MS);
++	else
++		q20_torch_log("on: 0x06 0x%02x (code %d, 101.6 mA) 0x08 0x%02x; limit %d s, re-trigger every %d s, chip timer %d ms",
++			      cur, MX_TORCH_CODE, mode, q20_torch_limit_s,
++			      Q20_TORCH_REARM_MS / 1000, MX_TORCH_TMR_MS);
++	snprintf(q20_torch_state, sizeof(q20_torch_state), "on%s",
++		 chiptest ? " (chip timer test)" : "");
++}
++
++/* Follows the request (brightness, the hrtimer, "chiptimer"). */
++static void q20_torch_work_fn(struct work_struct *work)
++{
++	unsigned long flags;
++	bool want, expired, chiptest;
++
++	spin_lock_irqsave(&q20_torch_req_lock, flags);
++	want = q20_torch_want;
++	expired = q20_torch_expired;
++	chiptest = q20_torch_chiptest_req;
++	q20_torch_expired = false;
++	q20_torch_chiptest_req = false;
++	if (expired)
++		q20_torch_want = want = false;
++	spin_unlock_irqrestore(&q20_torch_req_lock, flags);
++
++	mutex_lock(&q20_torch_lock);
++	if (expired && q20_torch_lit) {
++		q20_torch_st.limit_offs++;
++		q20_torch_dark("software limit");
++	} else if (!want && q20_torch_lit) {
++		q20_torch_dark("request");
++	} else if (want && !q20_torch_lit) {
++		q20_torch_light(chiptest);
++	}
++	mutex_unlock(&q20_torch_lock);
++}
++
++/* While lit: check, then re-trigger.  After an off: the second look. */
++static void q20_torch_watch_fn(struct work_struct *work)
++{
++	u8 s1 = 0, s2 = 0, mode = 0, cur = 0;
++	char why[96];
++	int rc;
++
++	mutex_lock(&q20_torch_lock);
++	if (q20_torch_dead || q20_torch_asleep)
++		goto out;
++	if (!q20_torch_lit) {
++		rc = q20_torch_rd(MX_MODE_SEL, &mode);
++		if (!rc)
++			rc = q20_torch_rd(MX_ITORCH1, &cur);
++		if (!rc && mode == MX_MODE_OFF && cur == 0x00) {
++			q20_torch_stuck = false;
++			goto out;
++		}
++		q20_torch_st.rescued++;
++		pr_err("q20: torch: second look: 0x08 %s0x%02x 0x06 0x%02x after an off: written again\n",
++		       rc ? "-- " : "", mode, cur);
++		if (++q20_torch_rescues > Q20_TORCH_RESCUE_MAX) {
++			pr_err("q20: torch: the off is still not confirmed after %d tries: left to the chip timer (%d ms)\n",
++			       Q20_TORCH_RESCUE_MAX, MX_TORCH_TMR_MS);
++			goto out;
++		}
++		q20_torch_wr(MX_MODE_SEL, MX_MODE_OFF);
++		q20_torch_wr(MX_ITORCH1, 0x00);
++		queue_delayed_work(q20_torch_wq, &q20_torch_watch,
++				   msecs_to_jiffies(Q20_TORCH_CHECK_MS));
++		goto out;
++	}
++	if (!q20_torch_conditions()) {
++		snprintf(why, sizeof(why), "%s", q20_torch_why);
++		q20_torch_dark(why);
++		goto out;
++	}
++	rc = q20_torch_rd(MX_STATUS1, &s1);
++	if (!rc)
++		rc = q20_torch_rd(MX_STATUS2, &s2);
++	if (!rc)
++		rc = q20_torch_rd(MX_MODE_SEL, &mode);
++	if (!rc)
++		rc = q20_torch_rd(MX_ITORCH1, &cur);
++	if (rc) {
++		snprintf(why, sizeof(why), "chip not read while lit (%d)", rc);
++		q20_torch_dark(why);
++		goto out;
++	}
++	q20_torch_s1 = s1;
++	q20_torch_s2 = s2;
++	if (s1) {
++		q20_torch_faulted = true;
++		q20_torch_st.faults++;
++		snprintf(why, sizeof(why), "fault, STATUS1 0x%02x STATUS2 0x%02x", s1, s2);
++		q20_torch_dark(why);
++		goto out;
++	}
++	if ((s2 & MX_STATUS2_DONE) || mode != MX_MODE_TORCH || cur != MX_ITORCH_ON) {
++		q20_torch_st.chip_ended++;
++		snprintf(why, sizeof(why), "%s: STATUS2 0x%02x 0x08 0x%02x 0x06 0x%02x after %lld ms",
++			 q20_torch_chiptest ? "chip timer test passed, the chip ended it" :
++			 "the chip ended it", s2, mode, cur,
++			 ktime_to_ms(ktime_sub(ktime_get(), q20_torch_trigger)));
++		q20_torch_dark(why);
++		goto out;
++	}
++	if (q20_torch_chiptest) {
++		snprintf(why, sizeof(why), "chip timer test: no end seen in STATUS2 0x%02x / 0x08 0x%02x after %d ms",
++			 s2, mode, Q20_TORCH_CHIPTEST_MS);
++		pr_err("q20: torch: %s\n", why);
++		q20_torch_dark(why);
++		goto out;
++	}
++	/* Re-trigger (datasheet p.70): TORCH_MODE 000, then 111; restarts the one-shot timer. */
++	rc = q20_torch_wr(MX_MODE_SEL, MX_MODE_OFF);
++	if (!rc)
++		rc = q20_torch_wr(MX_MODE_SEL, MX_MODE_TORCH);
++	if (!rc)
++		rc = q20_torch_rd(MX_MODE_SEL, &mode);
++	if (rc || mode != MX_MODE_TORCH) {
++		snprintf(why, sizeof(why), "re-trigger failed (%d, 0x08 0x%02x)", rc, mode);
++		q20_torch_dark(why);
++		goto out;
++	}
++	q20_torch_trigger = ktime_get();
++	q20_torch_st.rearms++;
++	queue_delayed_work(q20_torch_wq, &q20_torch_watch,
++			   msecs_to_jiffies(Q20_TORCH_REARM_MS));
++out:
++	mutex_unlock(&q20_torch_lock);
++}
++
++static enum hrtimer_restart q20_torch_timer_fn(struct hrtimer *t)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&q20_torch_req_lock, flags);
++	q20_torch_expired = true;
++	spin_unlock_irqrestore(&q20_torch_req_lock, flags);
++	queue_work(q20_torch_wq, &q20_torch_work);
++	return HRTIMER_NORESTART;
++}
++
++/* ======================================================================== */
++/* LED class                                                                */
++/* ======================================================================== */
++
++/* May be called in atomic context: the work does the I2C. */
++static void q20_torch_set(struct led_classdev *cdev, enum led_brightness b)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&q20_torch_req_lock, flags);
++	q20_torch_want = b != LED_OFF;
++	spin_unlock_irqrestore(&q20_torch_req_lock, flags);
++	queue_work(q20_torch_wq, &q20_torch_work);
++}
++
++static enum led_brightness q20_torch_get(struct led_classdev *cdev)
++{
++	return q20_torch_lit ? 1 : LED_OFF;
++}
++
++static ssize_t q20_torch_limit_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", q20_torch_limit_s);
++}
++
++/* 1-300 s; lower than the default only.  Acts on a lit torch at once. */
++static ssize_t q20_torch_limit_store(struct device *dev,
++				     struct device_attribute *attr,
++				     const char *buf, size_t count)
++{
++	int v;
++
++	if (kstrtoint(buf, 10, &v) || v < 1 || v > Q20_TORCH_LIMIT_MAX_S)
++		return -EINVAL;
++	mutex_lock(&q20_torch_lock);
++	q20_torch_limit_s = v;
++	if (q20_torch_lit)
++		hrtimer_start(&q20_torch_timer,
++			      ktime_add(q20_torch_since, ktime_set(v, 0)),
++			      HRTIMER_MODE_ABS);
++	mutex_unlock(&q20_torch_lock);
++	return count;
++}
++
++static DEVICE_ATTR(limit_s, S_IRUGO | S_IWUSR, q20_torch_limit_show,
++		   q20_torch_limit_store);
++
++static struct led_classdev q20_torch_cdev = {
++	.name = "torch",
++	.max_brightness = 1,
++	.brightness_set = q20_torch_set,
++	.brightness_get = q20_torch_get,
++};
++
++/* ======================================================================== */
++/* Suspend, reboot, panic                                                   */
++/* ======================================================================== */
++
++/* The hrtimer and the work do not run while the system sleeps. */
++static int q20_torch_pm_event(struct notifier_block *nb, unsigned long ev, void *p)
++{
++	switch (ev) {
++	case PM_SUSPEND_PREPARE:
++	case PM_HIBERNATION_PREPARE:
++		mutex_lock(&q20_torch_lock);
++		q20_torch_asleep = true;
++		if (q20_torch_lit || q20_torch_stuck) {
++			q20_torch_st.suspend++;
++			q20_torch_dark("suspend");
++		}
++		mutex_unlock(&q20_torch_lock);
++		cancel_delayed_work_sync(&q20_torch_watch);
++		break;
++	case PM_POST_SUSPEND:
++	case PM_POST_HIBERNATION:
++		mutex_lock(&q20_torch_lock);
++		q20_torch_asleep = false;
++		mutex_unlock(&q20_torch_lock);
++		break;
++	}
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block q20_torch_pm_nb = {
++	.notifier_call = q20_torch_pm_event,
++};
++
++/* Ordinary reboot and power off: process context, before the devices shut down. */
++static int q20_torch_reboot_event(struct notifier_block *nb, unsigned long ev, void *p)
++{
++	mutex_lock(&q20_torch_lock);
++	q20_torch_dead = true;
++	if (q20_torch_lit || q20_torch_stuck)
++		q20_torch_dark(ev == SYS_POWER_OFF ? "power off" : "reboot");
++	mutex_unlock(&q20_torch_lock);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block q20_torch_reboot_nb = {
++	.notifier_call = q20_torch_reboot_event,
++	.priority = INT_MAX,
++};
++
++/* No I2C here: i2c-qup needs interrupts and its mutex.  Only a log line. */
++static int q20_torch_panic_event(struct notifier_block *nb, unsigned long ev, void *p)
++{
++	pr_emerg("q20: torch: panic with the torch %s: not switched off here; the chip's one-shot timer ends it at most %d ms after the last re-trigger\n",
++		 q20_torch_lit ? "ON" : "off", MX_TORCH_TMR_MS);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block q20_torch_panic_nb = {
++	.notifier_call = q20_torch_panic_event,
++};
++
++/* ======================================================================== */
++/* /proc/q20_torch                                                          */
++/* ======================================================================== */
++
++static int q20_torch_proc_show(struct seq_file *m, void *v)
++{
++	mutex_lock(&q20_torch_lock);
++	seq_printf(m, "state: %s\n", q20_torch_state);
++	if (q20_torch_lit)
++		seq_printf(m, "lit: %lld ms, limit %d s, last trigger %lld ms ago%s\n",
++			   ktime_to_ms(ktime_sub(ktime_get(), q20_torch_since)),
++			   q20_torch_limit_s,
++			   ktime_to_ms(ktime_sub(ktime_get(), q20_torch_trigger)),
++			   q20_torch_chiptest ? " (chip timer test, no re-trigger)" : "");
++	seq_printf(m, "flags: ready %d stuck %d faulted %d dead %d asleep %d\n",
++		   q20_torch_ready, q20_torch_stuck, q20_torch_faulted,
++		   q20_torch_dead, q20_torch_asleep);
++	seq_printf(m, "bus: %s\n", q20_gsbi8_state());
++	seq_printf(m, "found: %s\n", q20_gsbi8_found());
++	if (q20_torch_lvs4_seen < 0)
++		seq_puts(m, "lvs4: not read\n");
++	else
++		seq_printf(m, "lvs4: PMIC 0x066 = 0x%02x (%s) at the last check\n",
++			   q20_torch_lvs4_seen,
++			   q20_torch_lvs4_seen & Q20_TORCH_PM_LVS4_EN ? "on" : "OFF");
++	seq_printf(m, "chip at boot: %s\n", q20_torch_boot_dump);
++	seq_printf(m, "chip at last read: %s\n", q20_torch_last_dump);
++	seq_printf(m, "status at the last look: STATUS1 0x%02x STATUS2 0x%02x\n",
++		   q20_torch_s1, q20_torch_s2);
++	seq_printf(m, "last refusal: %s\n", q20_torch_why);
++	seq_printf(m, "writes allowed: 0x08 c0/f8, 0x06 00/b2, 0x07 00, 0x0a 00, 0x0b 00, 0x0c 00, 0x10 5f, 0x11 01, 0x09 c6, 0x0d cf, 0x0e %02x (chip timer %d ms)\n",
++		   MX_TORCH_TMR_VAL, MX_TORCH_TMR_MS);
++	seq_printf(m, "counters: ons %lu offs %lu refused %lu limit_offs %lu rearms %lu chip_ended %lu faults %lu setups %lu reads %lu writes %lu bus_errors %lu refused_writes %lu verify_fail %lu rescued %lu suspend %lu log_dropped %lu\n",
++		   q20_torch_st.ons, q20_torch_st.offs, q20_torch_st.refused,
++		   q20_torch_st.limit_offs, q20_torch_st.rearms,
++		   q20_torch_st.chip_ended, q20_torch_st.faults,
++		   q20_torch_st.setups, q20_torch_st.reads, q20_torch_st.writes,
++		   q20_torch_st.bus_errors, q20_torch_st.refused_writes,
++		   q20_torch_st.verify_fail, q20_torch_st.rescued,
++		   q20_torch_st.suspend, q20_torch_st.log_dropped);
++	mutex_unlock(&q20_torch_lock);
++	return 0;
++}
++
++static int q20_torch_proc_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, q20_torch_proc_show, NULL);
++}
++
++static ssize_t q20_torch_proc_write(struct file *file, const char __user *ubuf,
++				    size_t count, loff_t *ppos)
++{
++	unsigned long flags;
++	char buf[16];
++	size_t n = min(count, sizeof(buf) - 1);
++	int rc = 0;
++
++	if (copy_from_user(buf, ubuf, n))
++		return -EFAULT;
++	buf[n] = 0;
++	if (!q20_torch_registered)
++		return -ENODEV;
++	if (!strncmp(buf, "read", 4)) {
++		mutex_lock(&q20_torch_lock);
++		q20_torch_dump(q20_torch_last_dump, sizeof(q20_torch_last_dump), NULL);
++		mutex_unlock(&q20_torch_lock);
++	} else if (!strncmp(buf, "chiptimer", 9)) {
++		mutex_lock(&q20_torch_lock);
++		if (q20_torch_lit) {
++			rc = -EBUSY;
++		} else {
++			spin_lock_irqsave(&q20_torch_req_lock, flags);
++			q20_torch_chiptest_req = true;
++			q20_torch_want = true;
++			spin_unlock_irqrestore(&q20_torch_req_lock, flags);
++			queue_work(q20_torch_wq, &q20_torch_work);
++		}
++		mutex_unlock(&q20_torch_lock);
++	} else {
++		rc = -EINVAL;
++	}
++	return rc ? rc : count;
++}
++
++static const struct file_operations q20_torch_proc_fops = {
++	.owner = THIS_MODULE,
++	.open = q20_torch_proc_open,
++	.read = seq_read,
++	.write = q20_torch_proc_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++/* ======================================================================== */
++/* Start                                                                    */
++/* ======================================================================== */
++
++/* Everything up to the chip's identification; false with q20_torch_state set. */
++static noinline bool __init q20_torch_find(void)
++{
++	struct i2c_adapter *adap;
++	u8 lvs4 = 0, id = 0, mode = 0;
++	int rc;
++
++	rc = q20_torch_lvs4(&lvs4);
++	pr_info("q20: torch: LVS4 (PMIC 0x066, the chip's supply) %s0x%02x (%d): %s\n",
++		rc ? "-- " : "", lvs4, rc,
++		rc ? "not read" : lvs4 & Q20_TORCH_PM_LVS4_EN ? "on" : "OFF");
++	if (rc || !(lvs4 & Q20_TORCH_PM_LVS4_EN)) {
++		snprintf(q20_torch_state, sizeof(q20_torch_state),
++			 "no torch: LVS4 %s (no RPM request is made here)", rc ? "not read" : "off");
++		pr_err("q20: torch: %s\n", q20_torch_state);
++		return false;
++	}
++	adap = q20_gsbi8_i2c_up();
++	if (!adap) {
++		snprintf(q20_torch_state, sizeof(q20_torch_state), "no torch: no GSBI8 bus");
++		pr_err("q20: torch: %s (%s)\n", q20_torch_state, q20_gsbi8_state());
++		return false;
++	}
++	q20_torch_client = i2c_new_dummy(adap, Q20_TORCH_ADDR);
++	if (!q20_torch_client) {
++		snprintf(q20_torch_state, sizeof(q20_torch_state), "no torch: 0x4a busy on i2c-8");
++		pr_err("q20: torch: %s\n", q20_torch_state);
++		return false;
++	}
++	rc = q20_torch_dump(q20_torch_boot_dump, sizeof(q20_torch_boot_dump), &id);
++	pr_info("q20: torch: MAX77387 at 0x4a as found: %s\n", q20_torch_boot_dump);
++	if (rc && !id) {
++		snprintf(q20_torch_state, sizeof(q20_torch_state),
++			 "no torch: no answer at 0x4a (%d)", rc);
++		pr_err("q20: torch: %s\n", q20_torch_state);
++		return false;
++	}
++	if (id != MX_CHIP_ID1_MAX77387) {
++		snprintf(q20_torch_state, sizeof(q20_torch_state),
++			 "no torch: CHIP_ID1 0x%02x, not 0x91", id);
++		pr_err("q20: torch: %s\n", q20_torch_state);
++		return false;
++	}
++	/* A trigger left set at the handoff (torch on, or armed on a pin): off. */
++	if (!q20_torch_rd(MX_MODE_SEL, &mode) && (mode & MX_MODE_TRIGGERS)) {
++		rc = q20_torch_wr(MX_MODE_SEL, MX_MODE_OFF);
++		pr_warn("q20: torch: 0x08 was 0x%02x at the handoff (a trigger set): 0x08 = 0xc0 %s\n",
++			mode, rc ? "FAILED" : "written");
++	}
++	return true;
++}
++
++/* late_initcall: after i2c-qup, the LED class and the SSBI bus of board-q20-tft.c. */
++static int __init q20_torch_init(void)
++{
++	struct platform_device *pdev;
++	int rc;
++
++	if (!machine_is_bb_classic())
++		return 0;
++	if (!q20_torch_enabled) {
++		pr_info("q20: torch: off (q20_torch=on for the MAX77387 torch on GSBI8)\n");
++		return 0;
++	}
++	if (!q20_torch_find())
++		goto proc;
++	q20_torch_wq = alloc_workqueue("q20_torch", WQ_HIGHPRI | WQ_MEM_RECLAIM, 1);
++	if (!q20_torch_wq) {
++		snprintf(q20_torch_state, sizeof(q20_torch_state), "no torch: no workqueue");
++		goto proc;
++	}
++	hrtimer_init(&q20_torch_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++	q20_torch_timer.function = q20_torch_timer_fn;
++	pdev = platform_device_register_simple("q20-torch", -1, NULL, 0);
++	if (IS_ERR(pdev)) {
++		snprintf(q20_torch_state, sizeof(q20_torch_state),
++			 "no torch: platform device %ld", PTR_ERR(pdev));
++		goto proc;
++	}
++	rc = led_classdev_register(&pdev->dev, &q20_torch_cdev);
++	if (rc) {
++		snprintf(q20_torch_state, sizeof(q20_torch_state),
++			 "no torch: LED class %d", rc);
++		goto proc;
++	}
++	if (device_create_file(q20_torch_cdev.dev, &dev_attr_limit_s))
++		pr_err("q20: torch: no sysfs limit_s\n");
++	register_pm_notifier(&q20_torch_pm_nb);
++	register_reboot_notifier(&q20_torch_reboot_nb);
++	atomic_notifier_chain_register(&panic_notifier_list, &q20_torch_panic_nb);
++	q20_torch_registered = true;
++	snprintf(q20_torch_state, sizeof(q20_torch_state), "off");
++	pr_info("q20: torch: LED \"torch\": 101.6 mA (0x06 = 0x%02x) when on, limit %d s (limit_s), re-trigger every %d s, chip timer 0x0e = 0x%02x (%d ms one-shot); nothing written until the first switch-on\n",
++		MX_ITORCH_ON, q20_torch_limit_s, Q20_TORCH_REARM_MS / 1000,
++		MX_TORCH_TMR_VAL, MX_TORCH_TMR_MS);
++proc:
++	if (!proc_create("q20_torch", S_IRUSR | S_IWUSR, NULL, &q20_torch_proc_fops))
++		pr_err("q20: torch: no /proc/q20_torch\n");
++	return 0;
++}
++late_initcall(q20_torch_init);

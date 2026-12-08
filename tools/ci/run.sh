@@ -11,7 +11,8 @@
 #                   licence headers, wording, tracked files, Markdown links and paths, YAML
 #                   under .github/, shell and Python lint
 #   host-tests      the host tests that need only Python, a C compiler, ksh and dash (on a
-#                   machine other than Linux the sensors HAL test runs itself in Docker)
+#                   machine other than Linux the sensors and camera HAL tests run themselves in
+#                   Docker)
 #   bb10-host       the payload build and its emulator test, the host tests that need the
 #                   payload (the boot bundle script's, and the release assembly's
 #                   tools/release/hosttest/run.sh), and the BB10-side host tests that need no
@@ -113,14 +114,20 @@ host-tests)
     step "regdump-compare.py selftest" python3 -I tools/register-dump/regdump-compare.py --selftest
     step "register dump host test" tools/register-dump/host-test.sh
     step "audio probe host test" sh tools/audio-probe/hosttest/run.sh
+    step "camera probe host test" sh tools/camera-probe/hosttest/run.sh
     step "modem probe host test" sh tools/modem-probe/hosttest/run.sh
+    step "modem SIM tools host test" sh tools/modem-sim/hosttest/run.sh
     step "PMIC watchdog pause host test" sh tools/pmic-wdpause/hosttest/run.sh
     step "boot picture host test" python3 artwork/boot-picture/host-draw-test.py
     step "sha256-file host test" sh bb10/boot-chooser/hosttest/sum-test.sh
     step "autostart hook failsafe host test" bb10/autostart-hook/hosttest/run.sh
     step "android host tests" android/hosttest/run.sh
     step "sensors HAL host test" devices/classic/android/device/sensors/hosttest/run.sh
+    step "audio HAL configuration host test" sh devices/classic/android/device/audio/hosttest/run.sh
+    step "camera HAL (torch) host test" sh devices/classic/android/device/camera/hosttest/run.sh
+    step "device performance properties host test" python3 -I devices/classic/android/device/perf/hosttest/test_perf_props.py
     step "perf host test" python3 -I tools/perf/hosttest/test_perf.py
+    step "serial watcher host test" python3 -I tools/serial/hosttest/test_watch.py
     step "installer host test" installer/hosttest/run.sh
     step "release zip and launcher host test" tools/release/hosttest/package-test.sh
     ;;

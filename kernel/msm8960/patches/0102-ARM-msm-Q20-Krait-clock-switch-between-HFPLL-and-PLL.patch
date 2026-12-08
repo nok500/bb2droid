@@ -1,0 +1,680 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: Q20: Krait clock switch between HFPLL and PLL8
+ (q20_cpufreq=on)
+
+A first CPU clock step that changes nothing but the clock multiplexer
+of each core.  BB10 left both Kraits at 1512 MHz on their HFPLLs, at
+1150 mV, with nothing in Linux to lower the clock.
+
+With q20_cpufreq=on, /proc/q20_cpufreq (root) shows each core's
+L2CPMR, AUX_CLK_SEL, HFPLL and SAW2 VCTL, and "echo 384", "echo 756"
+or "echo 1512" switches every online core between PLL8 (primary mux
+0, secondary AUX), HFPLL/2 and the HFPLL.  The cores stay at 1512 MHz
+until such a write.  The writes are those of acpuclock-krait.c's
+set_sec_clk_src() and set_pri_clk_src(), on the core they concern
+(smp_call_function_single): once per core the secondary mux to AUX
+with SECCLKAGD around it, then the primary mux; each read back, and
+a field that differs puts the core back on the HFPLL and stops all
+further switches until the next boot.  1512 <-> 756 goes through 384.
+
+Before every switch, read only: AUX_CLK_SEL 3 (PLL8) and HFPLL MODE 7,
+L 0x38 on both cores, SAW2 VCTL 0xa4 or more, and PLL8 running before
+a move onto it.  No voltage, HFPLL, L2, RPM, SPM or PLL vote is
+written: 384 MHz needs 850 mV and 756 MHz 975 mV in the fast PVS
+column of this phone, so the core runs above its table voltage, and
+BB10 parks a core on PLL8 at its present voltage on every clock
+change.  udelay, sched_clock and the clock events run from the TMR
+block, not from the CPU clock.  No cpufreq driver is registered.  A
+reboot puts the cores back on 1512 MHz.  Only the test configuration
+can select the option.
+---
+ arch/arm/mach-msm/Kconfig             |  17 +
+ arch/arm/mach-msm/Makefile            |   1 +
+ arch/arm/mach-msm/board-q20-cpufreq.c | 596 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 614 insertions(+)
+ create mode 100644 arch/arm/mach-msm/board-q20-cpufreq.c
+
+diff --git a/arch/arm/mach-msm/Kconfig b/arch/arm/mach-msm/Kconfig
+index 99717a6..eee6c60 100644
+--- a/arch/arm/mach-msm/Kconfig
++++ b/arch/arm/mach-msm/Kconfig
+@@ -1550,6 +1550,23 @@ config Q20_CAMERA_PROBE
+ 	  the cameras only: visible only with the test initramfs built in.
+ 	  See arch/arm/mach-msm/board-q20-camera.c.
+ 
++config Q20_CPUFREQ_MUX
++	bool "Q20: Krait clock switch between HFPLL and PLL8 (test aid)"
++	depends on INITRAMFS_SOURCE="/src/q20-initramfs-test/initramfs.list"
++	depends on MACH_BB_CLASSIC && ARCH_MSM8960 && ARCH_MSM_KRAIT
++	help
++	  Builds board-q20-cpufreq.c.  With q20_cpufreq=on on the command
++	  line: /proc/q20_cpufreq (root), and the cores stay at the 1512 MHz
++	  BB10 left.  "echo 384", "echo 756" or "echo 1512" switches every
++	  online core between PLL8 (384 MHz), HFPLL/2 and the HFPLL with the
++	  core's clock multiplexer alone (its L2CPMR, from that core): the
++	  secondary mux to AUX once, the primary mux per switch, each write
++	  read back.  No voltage, HFPLL, L2, RPM, SPM or PLL vote write; the
++	  core stays at the voltage BB10 left, which is above what 384 and
++	  756 MHz need.  No cpufreq driver is registered.  For bringing up
++	  CPU clock scaling only: visible only with the test initramfs built
++	  in.  See arch/arm/mach-msm/board-q20-cpufreq.c.
++
+ endif
+ 
+ config MSM_STACKED_MEMORY
+diff --git a/arch/arm/mach-msm/Makefile b/arch/arm/mach-msm/Makefile
+index 451b046..0a8a866 100644
+--- a/arch/arm/mach-msm/Makefile
++++ b/arch/arm/mach-msm/Makefile
+@@ -361,6 +361,7 @@ obj-$(CONFIG_Q20_IDLE) += board-q20-idle.o
+ obj-$(CONFIG_Q20_GSBI8_I2C) += board-q20-gsbi8.o
+ obj-$(CONFIG_Q20_TORCH) += board-q20-torch.o
+ obj-$(CONFIG_Q20_CAMERA_PROBE) += board-q20-camera.o
++obj-$(CONFIG_Q20_CPUFREQ_MUX) += board-q20-cpufreq.o
+ 
+ CFLAGS_msm_vibrator.o += -Idrivers/staging/android
+ CFLAGS_board-9615.o += -Idrivers/usb/gadget
+diff --git a/arch/arm/mach-msm/board-q20-cpufreq.c b/arch/arm/mach-msm/board-q20-cpufreq.c
+new file mode 100644
+index 0000000..d5cff6a
+--- /dev/null
++++ b/arch/arm/mach-msm/board-q20-cpufreq.c
+@@ -0,0 +1,596 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright The bb2droid Authors */
++/*
++ * BlackBerry Classic (Q20): switch both Krait cores between the clock BB10
++ * left (1512 MHz on each core's HFPLL) and PLL8 (384 MHz), optionally HFPLL/2
++ * (756 MHz), with the clock multiplexer alone (CONFIG_Q20_CPUFREQ_MUX, test
++ * configuration only).
++ *
++ *   q20_cpufreq=off   (default) nothing is read or written
++ *   q20_cpufreq=on    /proc/q20_cpufreq (root); the cores stay at 1512 MHz
++ *
++ *   echo 384  > /proc/q20_cpufreq     both online cores to PLL8
++ *   echo 756  > /proc/q20_cpufreq     both to HFPLL/2
++ *   echo 1512 > /proc/q20_cpufreq     both back to the HFPLL as BB10 left it
++ *
++ * No cpufreq driver is registered: msm cpufreq still finds no table, and no
++ * governor changes the clock.  loops_per_jiffy is not touched: udelay runs on
++ * the DGT (register_current_timer_delay in timer.c), sched_clock and the
++ * clock events on the GPT/DGT of the TMR block, none of them from the CPU
++ * clock, so the watchdog pets and the idle loop's timers keep their times.
++ *
++ * Each core's clock comes from its L2CPMR (L2 indirect register 0x4501 for
++ * core 0, 0x5501 for core 1, written through CP15 by set_l2_indirect_reg):
++ * bits 1:0 the primary mux (0 secondary source, 1 HFPLL, 2 HFPLL/2), bits 3:2
++ * the secondary mux (0 QSB, 2 AUX), bit 4 SECCLKAGD, bits 7:6 the HFPLL/2
++ * divider (0 = divide by 2).  The AUX input of each core is chosen by its
++ * AUX_CLK_SEL (ACC 0x02088014, 0x02098014): 3 = PLL8, as BB10 left it.  At the
++ * handoff BB10 left L2CPMR = 0x1: primary HFPLL, secondary QSB.
++ *
++ * Why this is safe at the voltage BB10 left (1150 mV, SAW2 VCTL 0xa4): BB10's
++ * clock code parks a core on PLL8 at 384 MHz at its present voltage on every
++ * clock change, as acpuclock-krait.c does in init_clock_sources(); and in
++ * the fast PVS column this phone uses (PTE fuse 0x00030c00, the same column
++ * in BB10's tables and in acpuclock-8960.c) 384 MHz needs 850 mV and 756 MHz
++ * 975 mV.  The core runs above its table voltage, never below it.
++ *
++ * Writes, all of them, each on the core it concerns (smp_call_function_single,
++ * interrupts off) through q20_cf_cpmr_set():
++ *   - once per core, before its first move away from the HFPLL: the secondary
++ *     mux to AUX, with SECCLKAGD set around it (set_sec_clk_src() of
++ *     acpuclock-krait.c).  The primary mux is on the HFPLL then, so the
++ *     secondary path is not in use;
++ *   - per switch, the primary mux to 0, 1 or 2 (set_pri_clk_src()), then
++ *     mb() and 1 us.  1512 <-> 756 passes through 384 (the reference parks
++ *     on the secondary source whenever it changes the HFPLL path).
++ * Each write is read back; a field that does not read as written puts the
++ * core back on the HFPLL (primary 1) and no further switch is made until the
++ * next boot.
++ *
++ * Read only, through q20_cf_peek() and its table q20_cf_regs[] alone, before
++ * every switch (a switch is refused when a value differs): AUX_CLK_SEL of
++ * both cores (3), HFPLL MODE (7) and L (0x38) of both cores, SAW2 VCTL of
++ * both cores (low byte 0xa4 or more: 1150 mV or more), BB_PLL8_STATUS bit 16
++ * (PLL8 running; checked before every move onto PLL8) and the apps PLL8 vote
++ * (logged).  The HFPLL of the L2 is read for /proc only.
++ *
++ * Never written: AUX_CLK_SEL, an HFPLL, the L2's L2CPMR (0x0500), SAW2 (no
++ * voltage), the RPM, a PLL vote, the SPM.
++ *
++ * /proc/q20_cpufreq shows each core's mux state and clock, the checks, a
++ * switch count and the time at each clock per core, and the last switches
++ * with their times.  A reboot or power off puts every core back on 1512 MHz
++ * first.  Hidden unless the test initramfs is built in.
++ */
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/smp.h>
++#include <linux/cpu.h>
++#include <linux/cpumask.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/mutex.h>
++#include <linux/ktime.h>
++#include <linux/hrtimer.h>
++#include <linux/string.h>
++#include <linux/notifier.h>
++#include <linux/reboot.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/uaccess.h>
++
++#include <asm/mach-types.h>
++#include <mach/msm_iomap.h>
++#include <mach/msm-krait-l2-accessors.h>
++
++#define Q20_CF_NCPU		2
++#define Q20_CF_PRI_SEC		0	/* primary mux: the secondary source */
++#define Q20_CF_PRI_HFPLL	1
++#define Q20_CF_PRI_HFPLL_DIV2	2
++#define Q20_CF_PRI_MASK		0x3
++#define Q20_CF_SEC_SHIFT	2
++#define Q20_CF_SEC_MASK		(0x3 << Q20_CF_SEC_SHIFT)
++#define Q20_CF_SEC_AUX		2
++#define Q20_CF_SECCLKAGD	BIT(4)
++#define Q20_CF_DIV2_MASK	(0x3 << 6)	/* 0: HFPLL/2 divides by 2 */
++#define Q20_CF_AUX_PLL8		3
++#define Q20_CF_HFPLL_MODE_ON	7
++#define Q20_CF_HFPLL_L_1512	0x38
++#define Q20_CF_VCTL_MIN		0xa4	/* 1150 mV, as BB10 left both cores */
++#define Q20_CF_PLL8_ACTIVE	BIT(16)
++#define Q20_CF_PLL8_VOTE	BIT(8)
++#define Q20_CF_HIST		16
++
++/* The L2CPMR of each core: the only L2 indirect registers this file writes. */
++static const u32 q20_cf_cpmr[Q20_CF_NCPU] = { 0x4501, 0x5501 };
++
++/* The registers this file reads, by index, through q20_cf_peek() alone. */
++enum {
++	Q20_CF_AUX0, Q20_CF_AUX1,
++	Q20_CF_HF0_MODE, Q20_CF_HF0_L, Q20_CF_HF1_MODE, Q20_CF_HF1_L,
++	Q20_CF_HFL2_MODE, Q20_CF_HFL2_L,
++	Q20_CF_VCTL0, Q20_CF_VCTL1,
++	Q20_CF_PLL8_STATUS, Q20_CF_PLL8_ENA,
++	Q20_CF_NREGS
++};
++/* In a section of its own, so that only its users hold its address (item 8d of check-image.py). */
++static void __iomem * const q20_cf_regs[Q20_CF_NREGS] __attribute__((section(".rodata.q20_cf_regs"))) = {
++	[Q20_CF_AUX0]		= MSM_ACC0_BASE + 0x14,		/* 0x02088014 AUX_CLK_SEL */
++	[Q20_CF_AUX1]		= MSM_ACC1_BASE + 0x14,		/* 0x02098014 */
++	[Q20_CF_HF0_MODE]	= MSM_HFPLL_BASE + 0x200,	/* 0x00903200 */
++	[Q20_CF_HF0_L]		= MSM_HFPLL_BASE + 0x208,
++	[Q20_CF_HF1_MODE]	= MSM_HFPLL_BASE + 0x300,	/* 0x00903300 */
++	[Q20_CF_HF1_L]		= MSM_HFPLL_BASE + 0x308,
++	[Q20_CF_HFL2_MODE]	= MSM_HFPLL_BASE + 0x400,	/* 0x00903400 */
++	[Q20_CF_HFL2_L]		= MSM_HFPLL_BASE + 0x408,
++	[Q20_CF_VCTL0]		= MSM_SAW0_BASE + 0x14,		/* 0x02089014 SAW2 VCTL */
++	[Q20_CF_VCTL1]		= MSM_SAW1_BASE + 0x14,		/* 0x02099014 */
++	[Q20_CF_PLL8_STATUS]	= MSM_CLK_CTL_BASE + 0x3158,	/* BB_PLL8_STATUS */
++	[Q20_CF_PLL8_ENA]	= MSM_CLK_CTL_BASE + 0x34C0,	/* BB_PLL_ENA_SC0 */
++};
++static const u8 q20_cf_aux[Q20_CF_NCPU] = { Q20_CF_AUX0, Q20_CF_AUX1 };
++static const u8 q20_cf_hf_mode[Q20_CF_NCPU] = { Q20_CF_HF0_MODE, Q20_CF_HF1_MODE };
++static const u8 q20_cf_hf_l[Q20_CF_NCPU] = { Q20_CF_HF0_L, Q20_CF_HF1_L };
++static const u8 q20_cf_vctl[Q20_CF_NCPU] = { Q20_CF_VCTL0, Q20_CF_VCTL1 };
++
++/* Primary mux value -> MHz, with the HFPLL at L 0x38 and PLL8 at 384 MHz. */
++static const unsigned int q20_cf_mhz[3] = { 384, 1512, 756 };
++
++static bool q20_cf_enabled;
++
++static int __init q20_cf_setup(char *p)
++{
++	if (p && !strcmp(p, "on"))
++		q20_cf_enabled = true;
++	else if (p && !strcmp(p, "off"))
++		q20_cf_enabled = false;
++	else
++		pr_warn("q20: cpufreq: q20_cpufreq=%s ignored: off or on\n", p ? p : "");
++	return 0;
++}
++early_param("q20_cpufreq", q20_cf_setup);
++
++static DEFINE_MUTEX(q20_cf_lock);
++static bool q20_cf_dead;		/* a read-back differed: no switch until the next boot */
++static bool q20_cf_down;		/* reboot or power off under way */
++static char q20_cf_why[160] = "-";
++
++static struct {
++	u32 cpmr_boot, cpmr;		/* L2CPMR at boot and at the last look */
++	bool seen;			/* L2CPMR read on this core */
++	bool sec_aux;			/* the secondary mux was set to AUX here */
++	int pri;			/* primary mux at the last look (-1: unknown) */
++	unsigned long switches, to[3];
++	ktime_t since;			/* at the clock of .pri since */
++	s64 ms_at[3];			/* time at each primary mux value */
++} q20_cf_core[Q20_CF_NCPU];
++
++static struct {
++	ktime_t when;
++	u8 cpu, from, to;
++	s8 rc;
++	u32 cpmr;
++} q20_cf_hist[Q20_CF_HIST];
++static unsigned int q20_cf_hist_n;
++
++static struct {
++	unsigned long requests, refused, switches, writes, verify_fail;
++} q20_cf_st;
++
++/* ======================================================================== */
++/* Registers                                                                */
++/* ======================================================================== */
++
++/* The only register read of this file outside the L2 indirect space. */
++static noinline __noclone u32 q20_cf_peek(int i)
++{
++	if (i < 0 || i >= Q20_CF_NREGS)
++		return 0;
++	return readl_relaxed(q20_cf_regs[i]);
++}
++
++static noinline __noclone u32 q20_cf_cpmr_get(int cpu)
++{
++	return get_l2_indirect_reg(q20_cf_cpmr[cpu]);
++}
++
++/* The only write of this file: the L2CPMR of @cpu, from that cpu. */
++static noinline __noclone void q20_cf_cpmr_set(int cpu, u32 v)
++{
++	set_l2_indirect_reg(q20_cf_cpmr[cpu], v);
++	q20_cf_st.writes++;
++}
++
++struct q20_cf_op {
++	int cpu;
++	bool sec;	/* set the secondary mux to AUX first */
++	int pri;	/* primary mux to set, or -1 */
++	u32 before, after;
++	int rc;
++};
++
++/* On the target cpu, interrupts off (smp_call_function_single). */
++static void q20_cf_on_cpu(void *arg)
++{
++	struct q20_cf_op *op = arg;
++	int cpu = op->cpu;
++	u32 v;
++
++	if (smp_processor_id() != cpu) {
++		op->rc = -EXDEV;
++		return;
++	}
++	v = q20_cf_cpmr_get(cpu);
++	op->before = v;
++	op->rc = 0;
++	if (op->sec && ((v & Q20_CF_SEC_MASK) >> Q20_CF_SEC_SHIFT) != Q20_CF_SEC_AUX) {
++		if ((v & Q20_CF_PRI_MASK) == Q20_CF_PRI_SEC) {
++			op->rc = -EBUSY;	/* the secondary path is in use: never changed under load */
++			return;
++		}
++		/* set_sec_clk_src(): SECCLKAGD around the change */
++		v |= Q20_CF_SECCLKAGD;
++		q20_cf_cpmr_set(cpu, v);
++		v = (v & ~Q20_CF_SEC_MASK) | (Q20_CF_SEC_AUX << Q20_CF_SEC_SHIFT);
++		q20_cf_cpmr_set(cpu, v);
++		v &= ~Q20_CF_SECCLKAGD;
++		q20_cf_cpmr_set(cpu, v);
++		mb();
++		udelay(1);
++	}
++	if (op->pri >= 0) {
++		/* set_pri_clk_src() */
++		v = (v & ~Q20_CF_PRI_MASK) | op->pri;
++		q20_cf_cpmr_set(cpu, v);
++		mb();
++		udelay(1);
++	}
++	op->after = q20_cf_cpmr_get(cpu);
++	if ((op->after & 0xff) != (v & 0xff))
++		op->rc = -EIO;
++}
++
++static int q20_cf_run(int cpu, bool sec, int pri, u32 *after)
++{
++	struct q20_cf_op op = { .cpu = cpu, .sec = sec, .pri = pri, .rc = -ENODEV };
++	int rc;
++
++	rc = smp_call_function_single(cpu, q20_cf_on_cpu, &op, 1);
++	if (rc)
++		return rc;
++	if (after)
++		*after = op.after;
++	q20_cf_core[cpu].cpmr = op.after;
++	q20_cf_core[cpu].seen = true;
++	return op.rc;
++}
++
++/* The read-only checks of a core before a switch; false with the reason in q20_cf_why. */
++static bool q20_cf_check(int cpu, int to)
++{
++	u32 aux = q20_cf_peek(q20_cf_aux[cpu]);
++	u32 mode = q20_cf_peek(q20_cf_hf_mode[cpu]);
++	u32 l = q20_cf_peek(q20_cf_hf_l[cpu]) & 0x3ff;
++	u32 vctl = q20_cf_peek(q20_cf_vctl[cpu]) & 0xff;
++	u32 pll8 = q20_cf_peek(Q20_CF_PLL8_STATUS);
++
++	if ((aux & 0x3) != Q20_CF_AUX_PLL8) {
++		snprintf(q20_cf_why, sizeof(q20_cf_why), "cpu%d AUX_CLK_SEL 0x%x, not 3 (PLL8)", cpu, aux);
++		return false;
++	}
++	if ((mode & 0x7) != Q20_CF_HFPLL_MODE_ON || l != Q20_CF_HFPLL_L_1512) {
++		snprintf(q20_cf_why, sizeof(q20_cf_why),
++			 "cpu%d HFPLL MODE 0x%x L 0x%x, not BB10's running 1512 MHz (7, 0x38)", cpu, mode, l);
++		return false;
++	}
++	if ((vctl & 0x80) != 0x80 || vctl < Q20_CF_VCTL_MIN) {
++		snprintf(q20_cf_why, sizeof(q20_cf_why), "cpu%d SAW2 VCTL 0x%02x, below 0xa4 (1150 mV)", cpu, vctl);
++		return false;
++	}
++	if (to == Q20_CF_PRI_SEC && !(pll8 & Q20_CF_PLL8_ACTIVE)) {
++		snprintf(q20_cf_why, sizeof(q20_cf_why),
++			 "PLL8 not running (BB_PLL8_STATUS 0x%x, apps vote %d)", pll8,
++			 !!(q20_cf_peek(Q20_CF_PLL8_ENA) & Q20_CF_PLL8_VOTE));
++		return false;
++	}
++	return true;
++}
++
++static void q20_cf_account(int cpu, int pri)
++{
++	ktime_t now = ktime_get();
++
++	if (q20_cf_core[cpu].pri >= 0 && q20_cf_core[cpu].pri < 3)
++		q20_cf_core[cpu].ms_at[q20_cf_core[cpu].pri] +=
++			ktime_to_ms(ktime_sub(now, q20_cf_core[cpu].since));
++	q20_cf_core[cpu].since = now;
++	q20_cf_core[cpu].pri = pri;
++}
++
++static void q20_cf_history(int cpu, int from, int to, int rc, u32 cpmr)
++{
++	unsigned int i = q20_cf_hist_n++ % Q20_CF_HIST;
++
++	q20_cf_hist[i].when = ktime_get();
++	q20_cf_hist[i].cpu = cpu;
++	q20_cf_hist[i].from = from;
++	q20_cf_hist[i].to = to;
++	q20_cf_hist[i].rc = rc;
++	q20_cf_hist[i].cpmr = cpmr;
++}
++
++/* A read-back differed: back to the HFPLL, no switch until the next boot.  Lock held. */
++static void q20_cf_fail(int cpu, int rc, u32 cpmr)
++{
++	u32 after = 0;
++	int rc2;
++
++	q20_cf_dead = true;
++	q20_cf_st.verify_fail++;
++	rc2 = q20_cf_run(cpu, false, Q20_CF_PRI_HFPLL, &after);
++	pr_err("q20: cpufreq: cpu%d L2CPMR read back 0x%08x (%d): back to the HFPLL (%d, L2CPMR 0x%08x); no switch until the next boot\n",
++	       cpu, cpmr, rc, rc2, after);
++	snprintf(q20_cf_why, sizeof(q20_cf_why),
++		 "cpu%d read back 0x%08x (%d); restored to the HFPLL (%d, 0x%08x): no switch until the next boot",
++		 cpu, cpmr, rc, rc2, after);
++	if (!rc2)
++		q20_cf_account(cpu, after & Q20_CF_PRI_MASK);
++}
++
++/* One core to primary mux @to.  Lock held. */
++static int q20_cf_switch_cpu(int cpu, int to)
++{
++	u32 cpmr = 0;
++	int from, rc;
++
++	rc = q20_cf_run(cpu, false, -1, &cpmr);
++	if (rc)
++		return rc;
++	from = cpmr & Q20_CF_PRI_MASK;
++	if (from == 3) {
++		snprintf(q20_cf_why, sizeof(q20_cf_why), "cpu%d L2CPMR 0x%08x: primary mux 3 is not known here", cpu, cpmr);
++		return -EINVAL;
++	}
++	if (q20_cf_core[cpu].pri < 0) {
++		q20_cf_core[cpu].pri = from;
++		q20_cf_core[cpu].since = ktime_get();
++	}
++	if (from == to)
++		return 0;
++	if (to == Q20_CF_PRI_HFPLL_DIV2 && (cpmr & Q20_CF_DIV2_MASK)) {
++		snprintf(q20_cf_why, sizeof(q20_cf_why),
++			 "cpu%d L2CPMR 0x%08x: HFPLL/2 divider bits 7:6 not 0 (never written here)", cpu, cpmr);
++		return -EINVAL;
++	}
++	/* HFPLL <-> HFPLL/2 parks on PLL8 in between, as the reference does */
++	if (from != Q20_CF_PRI_SEC && to != Q20_CF_PRI_SEC) {
++		if (!q20_cf_check(cpu, Q20_CF_PRI_SEC))
++			return -EPERM;
++		rc = q20_cf_run(cpu, true, Q20_CF_PRI_SEC, &cpmr);
++		q20_cf_history(cpu, from, Q20_CF_PRI_SEC, rc, cpmr);
++		if (rc) {
++			q20_cf_fail(cpu, rc, cpmr);
++			return rc;
++		}
++		q20_cf_account(cpu, Q20_CF_PRI_SEC);
++		from = Q20_CF_PRI_SEC;
++	}
++	rc = q20_cf_run(cpu, to == Q20_CF_PRI_SEC, to, &cpmr);
++	q20_cf_history(cpu, from, to, rc, cpmr);
++	if (rc) {
++		q20_cf_fail(cpu, rc, cpmr);
++		return rc;
++	}
++	if (to == Q20_CF_PRI_SEC)
++		q20_cf_core[cpu].sec_aux = true;
++	q20_cf_account(cpu, to);
++	q20_cf_core[cpu].switches++;
++	q20_cf_core[cpu].to[to]++;
++	q20_cf_st.switches++;
++	return 0;
++}
++
++/* Every online core to @mhz.  Lock held. */
++static int q20_cf_set(unsigned int mhz)
++{
++	int to, cpu, rc = 0, rc1;
++
++	q20_cf_st.requests++;
++	for (to = 0; to < 3; to++)
++		if (q20_cf_mhz[to] == mhz)
++			break;
++	if (to == 3)
++		return -EINVAL;
++	if (q20_cf_dead || q20_cf_down) {
++		q20_cf_st.refused++;
++		return -EIO;
++	}
++	/* every check of every core first; nothing is written when one fails */
++	for_each_online_cpu(cpu) {
++		if (cpu >= Q20_CF_NCPU || !q20_cf_check(cpu, to)) {
++			if (cpu >= Q20_CF_NCPU)
++				snprintf(q20_cf_why, sizeof(q20_cf_why), "cpu%d: no such Krait here", cpu);
++			q20_cf_st.refused++;
++			pr_err("q20: cpufreq: %u MHz refused: %s\n", mhz, q20_cf_why);
++			return -EPERM;
++		}
++	}
++	for_each_online_cpu(cpu) {
++		rc1 = q20_cf_switch_cpu(cpu, to);
++		if (rc1) {
++			pr_err("q20: cpufreq: cpu%d to %u MHz: %d (%s)\n", cpu, mhz, rc1, q20_cf_why);
++			rc = rc1;
++			if (q20_cf_dead)
++				break;
++		}
++	}
++	if (!rc) {
++		snprintf(q20_cf_why, sizeof(q20_cf_why), "-");
++		pr_info("q20: cpufreq: online cores at %u MHz (L2CPMR cpu0 0x%08x cpu1 0x%08x)\n", mhz,
++			q20_cf_core[0].cpmr, q20_cf_core[1].cpmr);
++	}
++	return rc;
++}
++
++/* ======================================================================== */
++/* Reboot                                                                   */
++/* ======================================================================== */
++
++static int q20_cf_reboot_event(struct notifier_block *nb, unsigned long ev, void *p)
++{
++	int cpu;
++
++	mutex_lock(&q20_cf_lock);
++	if (!q20_cf_dead) {
++		for_each_online_cpu(cpu)
++			if (cpu < Q20_CF_NCPU && q20_cf_core[cpu].pri >= 0 &&
++			    q20_cf_core[cpu].pri != Q20_CF_PRI_HFPLL)
++				q20_cf_switch_cpu(cpu, Q20_CF_PRI_HFPLL);
++	}
++	q20_cf_down = true;
++	mutex_unlock(&q20_cf_lock);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block q20_cf_reboot_nb = {
++	.notifier_call = q20_cf_reboot_event,
++	.priority = INT_MAX,
++};
++
++/* ======================================================================== */
++/* /proc/q20_cpufreq                                                        */
++/* ======================================================================== */
++
++static const char *q20_cf_pri_name(int pri)
++{
++	switch (pri) {
++	case Q20_CF_PRI_SEC: return "secondary";
++	case Q20_CF_PRI_HFPLL: return "HFPLL";
++	case Q20_CF_PRI_HFPLL_DIV2: return "HFPLL/2";
++	}
++	return "?";
++}
++
++static int q20_cf_proc_show(struct seq_file *m, void *v)
++{
++	ktime_t now;
++	int cpu, i, n;
++
++	mutex_lock(&q20_cf_lock);
++	for_each_online_cpu(cpu)
++		if (cpu < Q20_CF_NCPU)
++			q20_cf_run(cpu, false, -1, NULL);
++	now = ktime_get();
++	seq_printf(m, "state: %s\n", q20_cf_dead ? "NO SWITCH until the next boot (a read-back differed)" :
++		   q20_cf_down ? "reboot or power off under way" : "switches allowed (echo 384|756|1512)");
++	seq_printf(m, "last refusal: %s\n", q20_cf_why);
++	for (cpu = 0; cpu < Q20_CF_NCPU; cpu++) {
++		u32 c = q20_cf_core[cpu].cpmr;
++		int pri = c & Q20_CF_PRI_MASK, sec = (c & Q20_CF_SEC_MASK) >> Q20_CF_SEC_SHIFT;
++		s64 ms[3];
++
++		if (!q20_cf_core[cpu].seen) {
++			seq_printf(m, "cpu%d: %s\n", cpu, cpu_online(cpu) ? "not read" : "offline, not read");
++			continue;
++		}
++		for (i = 0; i < 3; i++)
++			ms[i] = q20_cf_core[cpu].ms_at[i];
++		if (q20_cf_core[cpu].pri >= 0 && q20_cf_core[cpu].pri < 3)
++			ms[q20_cf_core[cpu].pri] += ktime_to_ms(ktime_sub(now, q20_cf_core[cpu].since));
++		seq_printf(m, "cpu%d: L2CPMR 0x%08x (boot 0x%08x): primary %d %s, secondary %d %s, div2 bits %u, SECCLKAGD %u -> %s%u MHz%s\n",
++			   cpu, c, q20_cf_core[cpu].cpmr_boot, pri, q20_cf_pri_name(pri), sec,
++			   sec == Q20_CF_SEC_AUX ? "AUX" : sec == 0 ? "QSB" : "?",
++			   (c & Q20_CF_DIV2_MASK) >> 6, !!(c & Q20_CF_SECCLKAGD),
++			   pri == Q20_CF_PRI_SEC && sec != Q20_CF_SEC_AUX ? "NOT PLL8, " : "",
++			   pri < 3 ? q20_cf_mhz[pri] : 0, cpu_online(cpu) ? "" : " (offline: as last read)");
++		seq_printf(m, "cpu%d: AUX_CLK_SEL 0x%x, HFPLL MODE 0x%x L 0x%x, SAW2 VCTL 0x%02x; switches %lu (to 384: %lu, 1512: %lu, 756: %lu); ms at 384 %lld, 1512 %lld, 756 %lld\n",
++			   cpu, q20_cf_peek(q20_cf_aux[cpu]), q20_cf_peek(q20_cf_hf_mode[cpu]),
++			   q20_cf_peek(q20_cf_hf_l[cpu]) & 0x3ff, q20_cf_peek(q20_cf_vctl[cpu]) & 0xff,
++			   q20_cf_core[cpu].switches, q20_cf_core[cpu].to[Q20_CF_PRI_SEC],
++			   q20_cf_core[cpu].to[Q20_CF_PRI_HFPLL], q20_cf_core[cpu].to[Q20_CF_PRI_HFPLL_DIV2],
++			   ms[Q20_CF_PRI_SEC], ms[Q20_CF_PRI_HFPLL], ms[Q20_CF_PRI_HFPLL_DIV2]);
++	}
++	seq_printf(m, "l2: HFPLL MODE 0x%x L 0x%x (read only, never switched)\n",
++		   q20_cf_peek(Q20_CF_HFL2_MODE), q20_cf_peek(Q20_CF_HFL2_L) & 0x3ff);
++	seq_printf(m, "pll8: BB_PLL8_STATUS 0x%08x (running %d), apps vote %d\n",
++		   q20_cf_peek(Q20_CF_PLL8_STATUS),
++		   !!(q20_cf_peek(Q20_CF_PLL8_STATUS) & Q20_CF_PLL8_ACTIVE),
++		   !!(q20_cf_peek(Q20_CF_PLL8_ENA) & Q20_CF_PLL8_VOTE));
++	seq_printf(m, "counters: requests %lu refused %lu switches %lu writes %lu verify_fail %lu\n",
++		   q20_cf_st.requests, q20_cf_st.refused, q20_cf_st.switches, q20_cf_st.writes,
++		   q20_cf_st.verify_fail);
++	n = min_t(unsigned int, q20_cf_hist_n, Q20_CF_HIST);
++	for (i = 0; i < n; i++) {
++		unsigned int k = (q20_cf_hist_n - n + i) % Q20_CF_HIST;
++
++		seq_printf(m, "switch at %lld ms: cpu%u %u -> %u MHz: %s, L2CPMR 0x%08x\n",
++			   ktime_to_ms(q20_cf_hist[k].when), q20_cf_hist[k].cpu,
++			   q20_cf_mhz[q20_cf_hist[k].from % 3], q20_cf_mhz[q20_cf_hist[k].to % 3],
++			   q20_cf_hist[k].rc ? "FAILED" : "ok", q20_cf_hist[k].cpmr);
++	}
++	mutex_unlock(&q20_cf_lock);
++	return 0;
++}
++
++static int q20_cf_proc_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, q20_cf_proc_show, NULL);
++}
++
++static ssize_t q20_cf_proc_write(struct file *file, const char __user *ubuf,
++				 size_t count, loff_t *ppos)
++{
++	char buf[16];
++	size_t n = min(count, sizeof(buf) - 1);
++	unsigned int mhz;
++	int rc;
++
++	if (copy_from_user(buf, ubuf, n))
++		return -EFAULT;
++	buf[n] = 0;
++	if (kstrtouint(strim(buf), 10, &mhz))
++		return -EINVAL;
++	mutex_lock(&q20_cf_lock);
++	rc = q20_cf_set(mhz);
++	mutex_unlock(&q20_cf_lock);
++	return rc ? rc : count;
++}
++
++static const struct file_operations q20_cf_proc_fops = {
++	.owner = THIS_MODULE,
++	.open = q20_cf_proc_open,
++	.read = seq_read,
++	.write = q20_cf_proc_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++/* late_initcall: reads only; the cores stay where BB10 left them. */
++static int __init q20_cf_init(void)
++{
++	int cpu;
++
++	if (!machine_is_bb_classic())
++		return 0;
++	if (!q20_cf_enabled) {
++		pr_info("q20: cpufreq: off (q20_cpufreq=on for the 384/756/1512 MHz switch)\n");
++		return 0;
++	}
++	for (cpu = 0; cpu < Q20_CF_NCPU; cpu++) {
++		q20_cf_core[cpu].pri = -1;
++		if (!cpu_online(cpu) || q20_cf_run(cpu, false, -1, &q20_cf_core[cpu].cpmr_boot))
++			continue;
++		pr_info("q20: cpufreq: cpu%d L2CPMR 0x%08x, AUX_CLK_SEL 0x%x, HFPLL MODE 0x%x L 0x%x, SAW2 VCTL 0x%02x\n",
++			cpu, q20_cf_core[cpu].cpmr_boot, q20_cf_peek(q20_cf_aux[cpu]),
++			q20_cf_peek(q20_cf_hf_mode[cpu]), q20_cf_peek(q20_cf_hf_l[cpu]) & 0x3ff,
++			q20_cf_peek(q20_cf_vctl[cpu]) & 0xff);
++	}
++	pr_info("q20: cpufreq: PLL8 status 0x%08x, apps vote %d; nothing switched (echo 384|756|1512 > /proc/q20_cpufreq)\n",
++		q20_cf_peek(Q20_CF_PLL8_STATUS), !!(q20_cf_peek(Q20_CF_PLL8_ENA) & Q20_CF_PLL8_VOTE));
++	register_reboot_notifier(&q20_cf_reboot_nb);
++	if (!proc_create("q20_cpufreq", S_IRUSR | S_IWUSR, NULL, &q20_cf_proc_fops))
++		pr_err("q20: cpufreq: no /proc/q20_cpufreq\n");
++	return 0;
++}
++late_initcall(q20_cf_init);

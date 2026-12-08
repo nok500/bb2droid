@@ -1,0 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH 98/98] ARM: configs: q20_android_test_defconfig: torch on
+ GSBI8
+
+CONFIG_Q20_TORCH (q20_torch=on).  Without the switch nothing is read or
+written.  q20_android_defconfig is not changed.
+---
+ arch/arm/configs/q20_android_test_defconfig | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/arm/configs/q20_android_test_defconfig b/arch/arm/configs/q20_android_test_defconfig
+index 76992b1..83bdd6d 100644
+--- a/arch/arm/configs/q20_android_test_defconfig
++++ b/arch/arm/configs/q20_android_test_defconfig
+@@ -448,3 +448,4 @@ CONFIG_Q20_AUDIO_PROBE=y
+ CONFIG_Q20_AUDIO_PLAY=y
+ CONFIG_SND_SOC_Q20_CLASSIC=y
+ CONFIG_Q20_IDLE=y
++CONFIG_Q20_TORCH=y

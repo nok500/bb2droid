@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: Q20: SLIMBUS_0_TX device and BB10's microphone bias
+
+The microphones of the BlackBerry Classic reach the audio DSP through
+its AFE port SLIMBUS_0_TX (0x4001).  Its DAI device, msm-dai-q6.16385,
+was not registered; the sound card needs it as its capture back end
+(next patch).  It is now registered after the other devices of
+q20_audio=play, as an optional one: a failure is logged and the card is
+registered all the same, and the card leaves its capture link out when
+this device has no driver bound.  The speaker never depends on it.
+
+The codec's microphone bias is now set as BB10 sets it, not as
+board-8960.c does.  BB10's stock calibration library holds a codec
+sequence for each microphone device.  Those of the handset microphone
+(AMIC4) and of the speakerphone microphone (AMIC3) switch MIC BIAS2 and
+MIC BIAS3, both on CFILT3, write CFILT3_VAL bits 7:2 = 36 (0x90) and
+clear bit 4 of MICB2/3_CTL (external bypass capacitor).  They leave the
+LDO_H voltage bits (LDO_H_MODE_1 bits 3:2) at their power-on value 01
+(2.35 V), and no stock audio library was found to write them.  The
+reference values put MIC BIAS2 on CFILT2 at 2700 mV with LDO_H at
+2.85 V, above that.  Now: LDO_H 2.35 V; all three filters at 2000 mV,
+which tabla_find_k_value() turns into k = 36, BB10's register value;
+MIC BIAS2 and MIC BIAS3 on CFILT3; the external capacitor on MIC
+BIAS1-3, as BB10 sets bit 4 for all three.
+
+Nothing is switched on by this.  The codec driver writes these values
+at its probe; DAPM enables a bias only for a capture stream that uses
+its microphone.  The speaker path uses neither LDO_H nor the filters.
+---
+ arch/arm/mach-msm/board-q20-audio.c | 44 ++++++++++++++++++++++++++++++-------
+ 1 file changed, 36 insertions(+), 8 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-audio.c b/arch/arm/mach-msm/board-q20-audio.c
+index 1228bbb..c317e5c 100644
+--- a/arch/arm/mach-msm/board-q20-audio.c
++++ b/arch/arm/mach-msm/board-q20-audio.c
+@@ -127,8 +127,10 @@
+  *                      protocol (msm_slim_q20_answer_sat), then the devices
+  *                      of the sound card (SND_SOC_Q20_CLASSIC): msm-pcm-dsp,
+  *                      msm-pcm-routing, msm-dai-fe, msm-dai-q6.16384 (AFE
+- *                      port SLIMBUS_0_RX) and q20-classic-snd.  The card sets
+- *                      every gain to its lowest value.
++ *                      port SLIMBUS_0_RX), msm-dai-q6.16385 (AFE port
++ *                      SLIMBUS_0_TX, the microphones; optional: the card
++ *                      comes up without it) and q20-classic-snd.  The card
++ *                      sets every gain to its lowest value.
+  *
+  * What play writes besides probe and the DSP channel:
+  *   - LPASS clock controller: the codec speaker OSR branch (NS 0x6C bit 21),
+@@ -1000,6 +1002,20 @@ static struct platform_device q20_au_slim_device = {
+  * without its interrupt (irq -1: TLMM 62 is not configured), without
+  * regulators (the rails stay as BB10 left them) and without a reset GPIO
+  * (q20_au_codec_reset() does that before the device is added).
++ *
++ * Microphone bias as BB10 sets it, not as board-8960.c (which puts MIC
++ * BIAS2 on CFILT2 at 2700 mV with LDO_H at 2.85 V).  The stock codec
++ * sequences of the handset and speakerphone microphones (MIC BIAS2 for
++ * AMIC4, MIC BIAS3 for AMIC3) write CFILT3_VAL bits 7:2 = 36 (0x90), put
++ * both biases on CFILT3 and clear MICB2/3_CTL bit 4 (external bypass
++ * capacitor); they never write the LDO_H voltage bits (LDO_H_MODE_1 bits
++ * 3:2), which keep their power-on value 1 (2.35 V).  Here: LDO_H 2.35 V
++ * and every filter at 2000 mV, which tabla_find_k_value() turns into
++ * k = 36, the same register values (2200 mV * (36 + 4) / 44 = 2000 mV by
++ * the driver's formula) [static, assumed: the formula and the power-on
++ * value are the driver's].  Nothing is enabled here: the codec driver
++ * writes these values at its probe, and a bias is switched on only while
++ * a capture stream uses its microphone (q20-classic.c).
+  */
+ #define Q20_AU_TABLA_PDATA(product) {					\
+ 	.slimbus_slave_device = {					\
+@@ -1009,16 +1025,18 @@ static struct platform_device q20_au_slim_device = {
+ 	.irq = -1,							\
+ 	.num_irqs = TABLA_NUM_IRQS,					\
+ 	.reset_gpio = 0,						\
+-	.micbias = {	/* board-8960.c; checked by the codec driver */	\
+-		.ldoh_v = TABLA_LDOH_2P85_V,				\
+-		.cfilt1_mv = 1800,					\
+-		.cfilt2_mv = 2700,					\
+-		.cfilt3_mv = 1800,					\
++	.micbias = {	/* BB10's values (above) */			\
++		.ldoh_v = TABLA_LDOH_2P35_V,				\
++		.cfilt1_mv = 2000,					\
++		.cfilt2_mv = 2000,					\
++		.cfilt3_mv = 2000,					\
+ 		.bias1_cfilt_sel = TABLA_CFILT1_SEL,			\
+-		.bias2_cfilt_sel = TABLA_CFILT2_SEL,			\
++		.bias2_cfilt_sel = TABLA_CFILT3_SEL,			\
+ 		.bias3_cfilt_sel = TABLA_CFILT3_SEL,			\
+ 		.bias4_cfilt_sel = TABLA_CFILT3_SEL,			\
++		.bias1_ext_cap = 1,					\
+ 		.bias2_ext_cap = 1,					\
++		.bias3_ext_cap = 1,					\
+ 	},								\
+ }
+ 
+@@ -1499,6 +1517,16 @@ static void __init q20_au_play_devices(struct slim_device *sb)
+ 			return;
+ 		}
+ 	}
++	/*
++	 * The capture back end (SLIMBUS_0_TX) is optional: whatever happens
++	 * here, the card is registered, and it leaves out its capture link
++	 * when this device has no driver bound (q20-classic.c), so the speaker
++	 * never depends on it.
++	 */
++	rc = platform_device_register(&msm_cpudai1);
++	pr_info("q20: audio: play: %s.%d (SLIMBUS_0_TX, capture): %d, %s\n", msm_cpudai1.name,
++		msm_cpudai1.id, rc, !rc && msm_cpudai1.dev.driver ? "bound" :
++		"not bound: the card comes up without capture");
+ 	q20_au_card_device.dev.platform_data = (void *)(w->idbyte[0] == 1 ? "tabla1x_codec" : "tabla_codec");
+ 	rc = platform_device_register(&q20_au_card_device);
+ 	q20_au_card = !rc;

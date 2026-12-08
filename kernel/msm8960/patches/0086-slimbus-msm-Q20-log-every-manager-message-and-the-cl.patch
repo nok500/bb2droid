@@ -1,0 +1,628 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] slimbus: msm: Q20: log every manager message and the clock
+ state (slimlog)
+
+On the phone (q20_audio=play), some time after boot every message the
+manager sends to the codec ends with "TX timed out": the manager raises
+neither TX_MSG_SENT nor TX_NACKED_2, its interrupt count stays the same
+and none of its status words changes while a message waits.  The codec
+probe and the gain writes and reads at 0.87 s worked.  The log does not
+say what changed in between or when, nor whether a message left the
+manager late: one reply to a read that had timed out arrived 30 ms after
+the third try gave up, while the audio DSP was busy with a stream start.
+
+With the q20_audio word slimlog the board sets msm_slim_q20_log and a
+read-only look at the SLIMbus core clock and its source (LPASS PLL4
+status and mode, the applications processor's PLL4 vote, the clock's NS
+and status words), and the controller logs:
+ - each message it sends: first word, result (sent or refused twice) and
+   time to the interrupt, MGR_STATUS, MGR_INT_STAT and FRM_STAT before
+   and after, whether PLL4 runs and whether the applications vote for it;
+ - each message it receives, with its words; the interrupt handler only
+   records them, a work item prints them;
+ - a send completion that arrives with no message waiting for it (the
+   message last written went out late);
+ - when a message gets no answer within 1 s, the manager, framer and
+   interface status, information-element and interrupt registers (as the
+   dump of a refused message has them), the message words and the clock
+   state;
+ - every 100 ms, one line when the clock state, MGR_STATUS or FRM_STAT
+   changed since the last look.
+All of it is rate limited (300 message lines per 10 s, 10 dumps per
+minute, 20 change lines per 10 s), so a flood of messages cannot fill the
+log, and nothing of it writes a register.  The q20_audio= value gets a
+longer buffer for the added word.
+
+Test configuration only (CONFIG_Q20_AUDIO_PROBE); without the word the
+controller behaves as before.
+---
+ arch/arm/mach-msm/board-q20-audio.c        |  42 +++-
+ arch/arm/mach-msm/include/mach/q20_audio.h |  28 +++
+ drivers/slimbus/slim-msm-ctrl.c            | 340 +++++++++++++++++++++++++++++
+ 3 files changed, 406 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-audio.c b/arch/arm/mach-msm/board-q20-audio.c
+index 0587eb3..5231bf6 100644
+--- a/arch/arm/mach-msm/board-q20-audio.c
++++ b/arch/arm/mach-msm/board-q20-audio.c
+@@ -51,6 +51,14 @@
+  *                         The codec core driver reads the ID bytes and the
+  *                         version and logs them.
+  *                      Then the result and the manager's words again.
++ *                      The word slimlog (probe or play) makes the controller
++ *                      log every SLIMbus message it sends and receives, dump
++ *                      its registers and the SLIMbus clock state when a
++ *                      message it sent gets no answer, and log each change of
++ *                      that clock state (PLL4 status, the applications' PLL4
++ *                      vote, the SLIMbus clock words) and of MGR_STATUS and
++ *                      FRM_STAT, looked at every 100 ms; all rate limited
++ *                      and read only (q20_au_clk_read(), slim-msm-ctrl.c).
+  *
+  * What the kernel writes, all with q20_audio=probe only:
+  *   - LPASS clock controller 0x28000000: the SLIMbus core clock (NS 0xCC,
+@@ -275,10 +283,11 @@ static int q20_au_mode;
+ static bool q20_au_noreset;
+ static bool q20_au_nowake;		/* probe/play: do not wake the framer */
+ static bool q20_au_rebootbus;		/* probe/play: component off before the probe */
++static bool q20_au_slimlog;		/* probe/play: the controller logs every message */
+ 
+ static int __init q20_au_setup(char *p)
+ {
+-	char buf[32], *s, *w;
++	char buf[64], *s, *w;
+ 
+ 	if (!p)
+ 		return -EINVAL;
+@@ -298,7 +307,7 @@ static int __init q20_au_setup(char *p)
+ 		q20_au_mode = Q20_AU_PLAY;
+ #endif
+ 	else
+-		pr_warn("q20: audio: q20_audio=%s ignored: off, state, probe%s; words noreset, nowake, rebootbus\n", p,
++		pr_warn("q20: audio: q20_audio=%s ignored: off, state, probe%s; words noreset, nowake, rebootbus, slimlog\n", p,
+ 			IS_ENABLED(CONFIG_Q20_AUDIO_PLAY) ? ", dsp or play" : "");
+ 	while ((w = strsep(&s, ",")) != NULL) {
+ 		if (!strcmp(w, "noreset"))
+@@ -307,6 +316,8 @@ static int __init q20_au_setup(char *p)
+ 			q20_au_nowake = true;
+ 		else if (!strcmp(w, "rebootbus"))
+ 			q20_au_rebootbus = true;
++		else if (!strcmp(w, "slimlog"))
++			q20_au_slimlog = true;
+ 		else
+ 			pr_warn("q20: audio: q20_audio word %s ignored\n", w);
+ 	}
+@@ -544,6 +555,24 @@ static bool q20_au_slim_clk_runs(void)
+ 	return readl_relaxed(Q20_LCC_SLIM_STATUS) & Q20_SLIM_RUNS;
+ }
+ 
++/*
++ * For the controller's message log (word slimlog; msm_slim_q20_clk_state),
++ * read only: the SLIMbus core clock and its source as they are now.  The
++ * clock's status bit 0 only mirrors its enable (halt_check ENABLE in
++ * clock-8960.c); the clock really runs only while PLL4 does, and PLL4 runs
++ * while any processor votes for it.
++ */
++static void q20_au_clk_read(struct q20_au_clk_state *s)
++{
++	s->pll4_mode = readl_relaxed(Q20_LCC_PLL4_MODE);
++	s->pll4_status = readl_relaxed(Q20_LCC_PLL4_STATUS);
++	s->pll_ena_sc0 = readl_relaxed(Q20_GCC_PLL_ENA_SC0);
++	s->slim_ns = readl_relaxed(Q20_LCC_SLIM_NS);
++	s->slim_status = readl_relaxed(Q20_LCC_SLIM_STATUS);
++	s->pll4_active = !!(s->pll4_status & Q20_PLL4_ACTIVE);
++	s->apps_vote = !!(s->pll_ena_sc0 & Q20_PLL4_VOTE);
++}
++
+ /* The manager's words, read only and only while its core clock runs (an unclocked block stalls the bus). */
+ static void q20_au_log_manager(const char *when)
+ {
+@@ -1400,8 +1429,13 @@ static int __init q20_au_init(void)
+ 		if (rc)
+ 			return 0;
+ 	}
+-	pr_info("q20: audio: registering the SLIMbus controller (manager set-up follows)%s\n",
+-		msm_slim_q20_answer_sat ? "; the DSP's satellite protocol is answered" : "");
++	if (q20_au_slimlog) {
++		msm_slim_q20_clk_state = q20_au_clk_read;
++		msm_slim_q20_log = true;
++	}
++	pr_info("q20: audio: registering the SLIMbus controller (manager set-up follows)%s%s\n",
++		msm_slim_q20_answer_sat ? "; the DSP's satellite protocol is answered" : "",
++		msm_slim_q20_log ? "; every message is logged (slimlog)" : "");
+ 	rc = platform_device_register(&q20_au_slim_device);
+ 	if (rc || !q20_au_slim_device.dev.driver) {
+ 		pr_err("q20: audio: SLIMbus controller: register %d, %s: stop\n",
+diff --git a/arch/arm/mach-msm/include/mach/q20_audio.h b/arch/arm/mach-msm/include/mach/q20_audio.h
+index 98d119a..c8f9137 100644
+--- a/arch/arm/mach-msm/include/mach/q20_audio.h
++++ b/arch/arm/mach-msm/include/mach/q20_audio.h
+@@ -23,6 +23,34 @@ extern bool msm_slim_q20_answer_sat;
+ extern bool msm_slim_q20_irq_storm;
+ 
+ /*
++ * The SLIMbus core clock and its source as they are at the time of the call,
++ * read only (board-q20-audio.c): LPASS PLL4 mode and status, the
++ * applications processor's PLL4 vote (BB_PLL_ENA_SC0), and the SLIMbus core
++ * clock's NS and status words.  The status bit of that clock only mirrors
++ * its enable bit; whether the clock really runs depends on PLL4.
++ */
++struct q20_au_clk_state {
++	u32 pll4_mode;
++	u32 pll4_status;
++	u32 pll_ena_sc0;
++	u32 slim_ns;
++	u32 slim_status;
++	bool pll4_active;	/* PLL4 status bit 16 */
++	bool apps_vote;		/* BB_PLL_ENA_SC0 bit 4 */
++};
++
++/*
++ * q20_audio word slimlog: both set by board-q20-audio.c before it registers
++ * the SLIMbus controller.  The controller then logs every message it sends
++ * and receives (rate limited), dumps its registers and the clock state when
++ * a message it sent was neither acknowledged nor refused within 1 s, and
++ * logs every change of the clock state and of its status words (looked at
++ * every 100 ms).  Off otherwise.
++ */
++extern bool msm_slim_q20_log;
++extern void (*msm_slim_q20_clk_state)(struct q20_au_clk_state *s);
++
++/*
+  * apr_tal_q20.c (CONFIG_Q20_AUDIO_PLAY): adopt the shared-memory channel
+  * "apr_audio_svc" that BB10 left open to the audio DSP, and log its state.
+  */
+diff --git a/drivers/slimbus/slim-msm-ctrl.c b/drivers/slimbus/slim-msm-ctrl.c
+index 193de01..22e4f13 100644
+--- a/drivers/slimbus/slim-msm-ctrl.c
++++ b/drivers/slimbus/slim-msm-ctrl.c
+@@ -107,12 +107,31 @@
+  *    through the DSP needs the DSP to define its SLIMbus channels, and the
+  *    satellite protocol of this file is how it asks the manager to.
+  * Every device that reports present is logged with its logical address.
++ *
++ * With the q20_audio word slimlog the board also sets msm_slim_q20_log (and
++ * msm_slim_q20_clk_state, a read-only look at the SLIMbus core clock and its
++ * source PLL4).  Then every message the manager sends is logged with its
++ * first word and its result, together with MGR_STATUS, MGR_INT_STAT and
++ * FRM_STAT before and after it and whether PLL4 runs; every received
++ * message with its words (gathered by the interrupt handler, printed by a
++ * work item); a message that is neither acknowledged nor refused within 1 s
++ * with a register dump like the one of a refused message and the clock
++ * state; a send completion that arrives with no message waiting for it
++ * (the message last written left late); and, looked at every 100 ms, each
++ * change of the clock state, MGR_STATUS and FRM_STAT.  Everything is rate
++ * limited.  Reads only: nothing of this writes a register.
+  */
+ #ifdef CONFIG_Q20_AUDIO_PROBE
++#include <linux/kernel_stat.h>
++#include <linux/ratelimit.h>
++#include <linux/sched.h>
++#include <linux/workqueue.h>
+ #include <mach/q20_audio.h>
+ #define MSM_SLIM_Q20	1
+ bool msm_slim_q20_answer_sat;
+ bool msm_slim_q20_irq_storm;
++bool msm_slim_q20_log;
++void (*msm_slim_q20_clk_state)(struct q20_au_clk_state *s);
+ #else
+ #define MSM_SLIM_Q20	0
+ #define msm_slim_q20_answer_sat	true
+@@ -301,6 +320,27 @@ struct msm_slim_endp {
+ 	bool				connected;
+ };
+ 
++#if MSM_SLIM_Q20
++/* slimlog: what the interrupt handler saw, printed later by a work item. */
++#define MSM_SLIM_Q20_RING	64
++struct msm_slim_q20_rec {
++	u64	ns;		/* local_clock() in the handler */
++	u32	w[8];		/* the received words (8 at most: 31 bytes) */
++	u32	stat;		/* MGR_INT_STAT */
++	u32	seq;		/* messages received so far */
++	u8	len;		/* message length in bytes */
++	bool	late;		/* a send completion with no message waiting */
++};
++
++/* MGR_STATUS, MGR_INT_STAT and FRM_STAT at one time. */
++struct msm_slim_q20_snap {
++	u64	ns;
++	u32	mgr_stat;
++	u32	int_stat;
++	u32	frm_stat;
++};
++#endif
++
+ struct msm_slim_ctrl {
+ 	struct slim_controller  ctrl;
+ 	struct slim_framer	framer;
+@@ -335,6 +375,20 @@ struct msm_slim_ctrl {
+ 	enum msm_ctrl_state	state;
+ 	int			nsats;
+ 	u32			ver;
++#if MSM_SLIM_Q20
++	/* slimlog (msm_slim_q20_log) */
++	u32			q20_txstat;	/* MGR_INT_STAT of the last send completion */
++	u64			q20_txns;	/* and when the handler saw it */
++	unsigned int		q20_ntx;	/* messages sent */
++	unsigned int		q20_nrx;	/* messages received */
++	spinlock_t		q20_lock;
++	struct msm_slim_q20_rec	q20_ring[MSM_SLIM_Q20_RING];
++	unsigned int		q20_head, q20_tail, q20_lost;
++	struct work_struct	q20_print;
++	struct delayed_work	q20_watch;
++	u32			q20_seen[5];
++	bool			q20_seen_valid;
++#endif
+ };
+ 
+ struct msm_sat_chan {
+@@ -481,6 +535,251 @@ static struct msm_slim_sat *addr_to_sat(struct msm_slim_ctrl *dev, u8 laddr)
+ 	return sat;
+ }
+ 
++#if MSM_SLIM_Q20
++/*
++ * slimlog (see the top of this file).  Three rate limits: the lines of
++ * single messages (300 per 10 s), the dumps of messages that got no answer
++ * (10 per minute; one a second at most can happen, the wait is 1 s) and the
++ * changes the watch sees (20 per 10 s).
++ */
++static DEFINE_RATELIMIT_STATE(msm_slim_q20_msg_rs, 10 * HZ, 300);
++static DEFINE_RATELIMIT_STATE(msm_slim_q20_dump_rs, 60 * HZ, 10);
++static DEFINE_RATELIMIT_STATE(msm_slim_q20_watch_rs, 10 * HZ, 20);
++
++static void msm_slim_q20_clk(struct q20_au_clk_state *c)
++{
++	memset(c, 0, sizeof(*c));
++	if (msm_slim_q20_clk_state)
++		msm_slim_q20_clk_state(c);
++}
++
++/* Seconds (returned) and microseconds of a local_clock() value. */
++static unsigned long msm_slim_q20_sec(u64 ns, unsigned long *us)
++{
++	*us = do_div(ns, NSEC_PER_SEC) / NSEC_PER_USEC;
++	return (unsigned long)ns;
++}
++
++static void msm_slim_q20_snap(struct msm_slim_ctrl *dev,
++			      struct msm_slim_q20_snap *s)
++{
++	s->mgr_stat = readl_relaxed(dev->base + MGR_STATUS);
++	s->int_stat = readl_relaxed(dev->base + MGR_INT_STAT);
++	s->frm_stat = readl_relaxed(dev->base + FRM_STAT);
++	s->ns = local_clock();
++}
++
++/* In the interrupt handler: keep what it saw for msm_slim_q20_print(). */
++static void msm_slim_q20_rec(struct msm_slim_ctrl *dev, u32 stat,
++			     const u32 *w, u8 len, bool late)
++{
++	struct msm_slim_q20_rec *r;
++	int i;
++
++	spin_lock(&dev->q20_lock);
++	if ((dev->q20_head + 1) % MSM_SLIM_Q20_RING == dev->q20_tail) {
++		dev->q20_lost++;
++	} else {
++		r = &dev->q20_ring[dev->q20_head];
++		r->ns = local_clock();
++		r->stat = stat;
++		r->len = len;
++		r->late = late;
++		r->seq = dev->q20_nrx;
++		for (i = 0; i < ARRAY_SIZE(r->w); i++)
++			r->w[i] = (w && i < ((len + 3) >> 2)) ? w[i] : 0;
++		dev->q20_head = (dev->q20_head + 1) % MSM_SLIM_Q20_RING;
++	}
++	spin_unlock(&dev->q20_lock);
++	schedule_work(&dev->q20_print);
++}
++
++/*
++ * In the interrupt handler: a send completion (sent, or refused twice).
++ * With no message waiting for it (wr_comp NULL: the wait for it ended
++ * before), the message last written to the manager went out late.
++ */
++static void msm_slim_q20_tx_isr(struct msm_slim_ctrl *dev, u32 stat)
++{
++	if (!msm_slim_q20_log)
++		return;
++	dev->q20_txstat = stat;
++	dev->q20_txns = local_clock();
++	if (!dev->wr_comp)
++		msm_slim_q20_rec(dev, stat, NULL, 0, true);
++}
++
++/* In the interrupt handler: a received message of len bytes. */
++static void msm_slim_q20_rx_isr(struct msm_slim_ctrl *dev, u32 stat,
++				const u32 *w, u8 len)
++{
++	if (!msm_slim_q20_log)
++		return;
++	dev->q20_nrx++;
++	msm_slim_q20_rec(dev, stat, w, len, false);
++}
++
++static void msm_slim_q20_print(struct work_struct *work)
++{
++	struct msm_slim_ctrl *dev = container_of(work, struct msm_slim_ctrl,
++						 q20_print);
++	struct msm_slim_q20_rec r;
++	unsigned long flags, s, us;
++	unsigned int lost = 0;
++	char line[80];
++	int i, n;
++
++	for (;;) {
++		spin_lock_irqsave(&dev->q20_lock, flags);
++		if (dev->q20_tail == dev->q20_head) {
++			lost = dev->q20_lost;
++			dev->q20_lost = 0;
++			spin_unlock_irqrestore(&dev->q20_lock, flags);
++			break;
++		}
++		r = dev->q20_ring[dev->q20_tail];
++		dev->q20_tail = (dev->q20_tail + 1) % MSM_SLIM_Q20_RING;
++		spin_unlock_irqrestore(&dev->q20_lock, flags);
++		if (!__ratelimit(&msm_slim_q20_msg_rs))
++			continue;
++		s = msm_slim_q20_sec(r.ns, &us);
++		if (r.late) {
++			dev_info(dev->dev, "Q20: slimlog: at %lu.%06lu a send completion with no message waiting for it (MGR_INT_STAT %08x): the message last written went out late\n",
++				 s, us, r.stat);
++			continue;
++		}
++		n = 0;
++		line[0] = 0;
++		for (i = 0; i < ((r.len + 3) >> 2) && i < ARRAY_SIZE(r.w); i++)
++			n += scnprintf(line + n, sizeof(line) - n, " %08x",
++				       r.w[i]);
++		dev_info(dev->dev, "Q20: slimlog: RX %u at %lu.%06lu: mc 0x%02x mt %u from 0x%02x len %u:%s\n",
++			 r.seq, s, us, (r.w[0] >> 8) & 0xFF, (r.w[0] >> 5) & 7,
++			 (r.w[0] >> 16) & 0xFF, r.len, line);
++	}
++	if (lost)
++		dev_err(dev->dev, "Q20: slimlog: %u interrupt records lost (ring full)\n",
++			lost);
++}
++
++/* Before a message is written to the manager's TX registers. */
++static void msm_slim_q20_tx_before(struct msm_slim_ctrl *dev,
++				   struct msm_slim_q20_snap *b)
++{
++	if (!msm_slim_q20_log)
++		return;
++	dev->q20_txstat = 0;
++	msm_slim_q20_snap(dev, b);
++}
++
++/* A message got no answer: the registers, its words and the clock state. */
++static void msm_slim_q20_dump(struct msm_slim_ctrl *dev, const char *why,
++			      const u32 *w, u8 len)
++{
++	static const struct {
++		u16 off;
++		const char *name;
++	} r[] = {
++		{ MGR_CFG, "MGR_CFG" }, { MGR_STATUS, "MGR_STATUS" },
++		{ MGR_INT_EN, "MGR_INT_EN" }, { MGR_INT_STAT, "MGR_INT_STAT" },
++		{ MGR_IE_STAT, "MGR_IE_STAT" }, { MGR_VE_STAT, "MGR_VE_STAT" },
++		{ FRM_CFG, "FRM_CFG" }, { FRM_STAT, "FRM_STAT" },
++		{ FRM_INT_STAT, "FRM_INT_STAT" }, { FRM_IE_STAT, "FRM_IE_STAT" },
++		{ FRM_VE_STAT, "FRM_VE_STAT" }, { INTF_STAT, "INTF_STAT" },
++		{ INTF_INT_STAT, "INTF_INT_STAT" },
++		{ INTF_IE_STAT, "INTF_IE_STAT" },
++	};
++	struct q20_au_clk_state c;
++	char line[400];
++	int i, n = 0;
++
++	if (!__ratelimit(&msm_slim_q20_dump_rs))
++		return;
++	for (i = 0; i < ARRAY_SIZE(r); i++)
++		n += scnprintf(line + n, sizeof(line) - n, " %s %08x",
++			       r[i].name, readl_relaxed(dev->base + r[i].off));
++	dev_err(dev->dev, "Q20: slimlog: %s:%s; interrupt %d taken %u times, %u sent, %u received\n",
++		why, line, dev->irq, kstat_irqs(dev->irq), dev->q20_ntx,
++		dev->q20_nrx);
++	n = 0;
++	line[0] = 0;
++	for (i = 0; i < ((len + 3) >> 2) && i < 10; i++)
++		n += scnprintf(line + n, sizeof(line) - n, " %08x", w[i]);
++	msm_slim_q20_clk(&c);
++	dev_err(dev->dev, "Q20: slimlog: %s: message%s; PLL4 MODE %08x STATUS %08x (runs %d), BB_PLL_ENA_SC0 %08x (applications vote %d), SLIMbus clock NS %08x STATUS %08x\n",
++		why, line, c.pll4_mode, c.pll4_status, c.pll4_active,
++		c.pll_ena_sc0, c.apps_vote, c.slim_ns, c.slim_status);
++}
++
++/* After the wait for the manager's answer to a message of len bytes. */
++static void msm_slim_q20_tx_after(struct msm_slim_ctrl *dev, const u32 *w,
++				  u8 len, const struct msm_slim_q20_snap *b,
++				  int timeout)
++{
++	struct msm_slim_q20_snap a;
++	struct q20_au_clk_state c;
++	unsigned long s, us;
++	u64 took;
++	u32 isr;
++
++	if (!msm_slim_q20_log)
++		return;
++	dev->q20_ntx++;
++	if (!timeout) {
++		msm_slim_q20_dump(dev, "TX timed out", w, len);
++		return;
++	}
++	if (!__ratelimit(&msm_slim_q20_msg_rs))
++		return;
++	isr = dev->q20_txstat;
++	msm_slim_q20_snap(dev, &a);
++	took = (isr ? dev->q20_txns : a.ns) - b->ns;
++	do_div(took, NSEC_PER_USEC);
++	msm_slim_q20_clk(&c);
++	s = msm_slim_q20_sec(b->ns, &us);
++	dev_info(dev->dev, "Q20: slimlog: TX %u at %lu.%06lu: %08x mc 0x%02x mt %u to 0x%02x len %u: %s after %llu us; MGR_STATUS %08x %08x, MGR_INT_STAT %08x %08x %08x, FRM_STAT %08x %08x; PLL4 runs %d, applications vote %d\n",
++		 dev->q20_ntx, s, us, w[0], (w[0] >> 8) & 0x7F, (w[0] >> 5) & 7,
++		 (w[0] >> 16) & 0xFF, len,
++		 (isr & MGR_INT_TX_MSG_SENT) ? "sent" :
++		 (isr & MGR_INT_TX_NACKED_2) ? "refused twice" : "no status",
++		 (unsigned long long)took, b->mgr_stat, a.mgr_stat,
++		 b->int_stat, isr, a.int_stat, b->frm_stat, a.frm_stat,
++		 c.pll4_active, c.apps_vote);
++}
++
++/*
++ * Every 100 ms: the clock state, MGR_STATUS and FRM_STAT; one line when one
++ * of them changed since the last look (the first look too).
++ */
++static void msm_slim_q20_watch(struct work_struct *work)
++{
++	struct msm_slim_ctrl *dev = container_of(to_delayed_work(work),
++						 struct msm_slim_ctrl, q20_watch);
++	struct q20_au_clk_state c;
++	u32 now[5];
++
++	msm_slim_q20_clk(&c);
++	now[0] = c.pll4_active;
++	now[1] = c.apps_vote;
++	now[2] = c.slim_status;
++	now[3] = readl_relaxed(dev->base + MGR_STATUS);
++	now[4] = readl_relaxed(dev->base + FRM_STAT);
++	if (!dev->q20_seen_valid || memcmp(now, dev->q20_seen, sizeof(now))) {
++		if (__ratelimit(&msm_slim_q20_watch_rs))
++			dev_info(dev->dev, "Q20: slimlog: %s: PLL4 STATUS %08x (runs %d) MODE %08x, BB_PLL_ENA_SC0 %08x (applications vote %d), SLIMbus clock NS %08x STATUS %08x, MGR_STATUS %08x FRM_STAT %08x; interrupt %d taken %u times, %u sent, %u received\n",
++				 dev->q20_seen_valid ? "changed" : "first look",
++				 c.pll4_status, c.pll4_active, c.pll4_mode,
++				 c.pll_ena_sc0, c.apps_vote, c.slim_ns,
++				 c.slim_status, now[3], now[4], dev->irq,
++				 kstat_irqs(dev->irq), dev->q20_ntx,
++				 dev->q20_nrx);
++		memcpy(dev->q20_seen, now, sizeof(now));
++		dev->q20_seen_valid = true;
++	}
++	schedule_delayed_work(&dev->q20_watch, msecs_to_jiffies(100));
++}
++#endif
++
+ static irqreturn_t msm_slim_interrupt(int irq, void *d)
+ {
+ 	struct msm_slim_ctrl *dev = d;
+@@ -488,6 +787,9 @@ static irqreturn_t msm_slim_interrupt(int irq, void *d)
+ 	u32 stat = readl_relaxed(dev->base + MGR_INT_STAT);
+ 
+ 	if (stat & MGR_INT_TX_MSG_SENT || stat & MGR_INT_TX_NACKED_2) {
++#if MSM_SLIM_Q20
++		msm_slim_q20_tx_isr(dev, stat);
++#endif
+ 		if (stat & MGR_INT_TX_MSG_SENT)
+ 			writel_relaxed(MGR_INT_TX_MSG_SENT,
+ 					dev->base + MGR_INT_CLR);
+@@ -544,6 +846,9 @@ static irqreturn_t msm_slim_interrupt(int irq, void *d)
+ 		mt = (rx_buf[0] >> 5) & 0x7;
+ 		mc = (rx_buf[0] >> 8) & 0xff;
+ 		dev_dbg(dev->dev, "MC: %x, MT: %x\n", mc, mt);
++#if MSM_SLIM_Q20
++		msm_slim_q20_rx_isr(dev, stat, rx_buf, len);
++#endif
+ 		if (mt == SLIM_MSG_MT_DEST_REFERRED_USER ||
+ 				mt == SLIM_MSG_MT_SRC_REFERRED_USER) {
+ 			u8 laddr = (u8)((rx_buf[0] >> 16) & 0xFF);
+@@ -872,6 +1177,9 @@ static int msm_xfer_msg(struct slim_controller *ctrl, struct slim_msg_txn *txn)
+ 	int msgv = -1;
+ 	u8 la = txn->la;
+ 	u8 mc = (u8)(txn->mc & 0xFF);
++#if MSM_SLIM_Q20
++	struct msm_slim_q20_snap q20b;
++#endif
+ 	/*
+ 	 * Voting for runtime PM: Slimbus has 2 possible use cases:
+ 	 * 1. messaging
+@@ -970,10 +1278,16 @@ static int msm_xfer_msg(struct slim_controller *ctrl, struct slim_msg_txn *txn)
+ 		*(puc) = *(puc) + dev->pipe_b;
+ 	}
+ 	dev->wr_comp = &done;
++#if MSM_SLIM_Q20
++	msm_slim_q20_tx_before(dev, &q20b);
++#endif
+ 	msm_send_msg_buf(ctrl, pbuf, txn->rl);
+ 	timeout = wait_for_completion_timeout(&done, HZ);
+ 	if (!timeout)
+ 		dev->wr_comp = NULL;
++#if MSM_SLIM_Q20
++	msm_slim_q20_tx_after(dev, pbuf, txn->rl, &q20b, timeout);
++#endif
+ 	if (mc == SLIM_MSG_MC_RECONFIGURE_NOW) {
+ 		if ((txn->mc == (SLIM_MSG_MC_RECONFIGURE_NOW |
+ 					SLIM_MSG_CLK_PAUSE_SEQ_FLG)) &&
+@@ -1039,6 +1353,9 @@ static int msm_set_laddr(struct slim_controller *ctrl, const u8 *ea,
+ 	struct completion done;
+ 	int timeout, ret, retries = 0;
+ 	u32 *buf;
++#if MSM_SLIM_Q20
++	struct msm_slim_q20_snap q20b;
++#endif
+ retry_laddr:
+ 	init_completion(&done);
+ 	mutex_lock(&dev->tx_lock);
+@@ -1051,6 +1368,9 @@ retry_laddr:
+ 	buf[2] = laddr;
+ 
+ 	dev->wr_comp = &done;
++#if MSM_SLIM_Q20
++	msm_slim_q20_tx_before(dev, &q20b);
++#endif
+ 	ret = msm_send_msg_buf(ctrl, buf, 9);
+ 	timeout = wait_for_completion_timeout(&done, HZ);
+ 	if (!timeout)
+@@ -1060,6 +1380,9 @@ retry_laddr:
+ 		dev->err = 0;
+ 		dev->wr_comp = NULL;
+ 	}
++#if MSM_SLIM_Q20
++	msm_slim_q20_tx_after(dev, buf, 9, &q20b, timeout);
++#endif
+ 	mutex_unlock(&dev->tx_lock);
+ 	if (ret) {
+ 		pr_err("set LADDR:0x%x failed:ret:%d, retrying", laddr, ret);
+@@ -2144,6 +2467,11 @@ static int __devinit msm_slim_probe(struct platform_device *pdev)
+ 	init_completion(&dev->reconf);
+ 	mutex_init(&dev->tx_lock);
+ 	spin_lock_init(&dev->rx_lock);
++#if MSM_SLIM_Q20
++	spin_lock_init(&dev->q20_lock);
++	INIT_WORK(&dev->q20_print, msm_slim_q20_print);
++	INIT_DELAYED_WORK(&dev->q20_watch, msm_slim_q20_watch);
++#endif
+ 	dev->ee = 1;
+ 	if (rxreg_access)
+ 		dev->use_rx_msgqs = 0;
+@@ -2284,6 +2612,12 @@ static int __devinit msm_slim_probe(struct platform_device *pdev)
+ 	pm_runtime_use_autosuspend(&pdev->dev);
+ 	pm_runtime_set_autosuspend_delay(&pdev->dev, MSM_SLIM_AUTOSUSPEND);
+ 	pm_runtime_set_active(&pdev->dev);
++#if MSM_SLIM_Q20
++	if (msm_slim_q20_log) {
++		dev_info(dev->dev, "Q20: slimlog: every message sent and received is logged; clock and status looked at every 100 ms\n");
++		schedule_delayed_work(&dev->q20_watch, 0);
++	}
++#endif
+ 
+ 	dev_dbg(dev->dev, "MSM SB controller is up!\n");
+ 	return 0;
+@@ -2334,7 +2668,13 @@ static int __devexit msm_slim_remove(struct platform_device *pdev)
+ 	}
+ 	pm_runtime_disable(&pdev->dev);
+ 	pm_runtime_set_suspended(&pdev->dev);
++#if MSM_SLIM_Q20
++	cancel_delayed_work_sync(&dev->q20_watch);
++#endif
+ 	free_irq(dev->irq, dev);
++#if MSM_SLIM_Q20
++	cancel_work_sync(&dev->q20_print);
++#endif
+ 	slim_del_controller(&dev->ctrl);
+ 	clk_put(dev->rclk);
+ 	if (dev->hclk)

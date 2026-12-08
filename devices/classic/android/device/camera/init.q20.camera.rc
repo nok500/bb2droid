@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright The bb2droid Authors
+#
+# BlackBerry Classic (Q20): the torch node for the torch-only camera HAL. Installed as /vendor/etc/init/init.q20.camera.rc
+# In the image only with Q20_CAMERA_HAL=torch ("Camera" in device.mk). A build without it does not have this file.
+#
+# Kernel side (patches 0096-0099, q20_torch=on, test kernel only): the LED class device "torch" of the platform
+# device q20-torch, /sys/class/leds/torch -> /sys/devices/platform/q20-torch/leds/torch. The kernel creates
+# brightness root 0644; limit_s (root 0644) and /proc/q20_torch (root 0600) stay as they are.
+# The HAL runs in android.hardware.camera.provider@2.4-service as user cameraserver (the rc of that module).
+# Without the node (another kernel, or q20_torch=off) these two lines fail with a log line and nothing else happens;
+# the HAL then offers no camera.
+
+on early-boot
+    # The label (q20_sysfs_torch) is applied by camera/sepolicy/file_contexts when ueventd restores the labels of
+    # the LED device at coldboot. Only the owner changes: no other user or group gets write access.
+    chown cameraserver cameraserver /sys/class/leds/torch/brightness
+    chmod 0644 /sys/class/leds/torch/brightness

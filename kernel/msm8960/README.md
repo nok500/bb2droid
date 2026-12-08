@@ -39,6 +39,11 @@ configuration adds what helps bring hardware up and must not be in a kernel for 
 | `CONFIG_SECURITY_DMESG_RESTRICT` | on | off |
 | `CONFIG_Q20_AUDIO_PROBE` (with `CONFIG_SLIMBUS`, `CONFIG_SLIMBUS_MSM_CTRL`, `CONFIG_WCD9310_CODEC`) | off | finding the WCD9310 codec over SLIMbus, see below |
 | `CONFIG_Q20_AUDIO_PLAY` (with `CONFIG_SND_SOC`, `CONFIG_SND_SOC_Q20_CLASSIC`) | off | speaker playback through the audio DSP BB10 left running, see below |
+| `CONFIG_Q20_IDLE` | off | WFI in the idle loop after a check of the SPMs (`q20_idle=`), see below. Not run on a phone yet |
+| `CONFIG_Q20_TORCH` (with `CONFIG_Q20_GSBI8_I2C`) | off | the torch through the MAX77387 on GSBI8 (`q20_torch=`), see below. The re-trigger of patch 0099 is not run on a phone yet |
+| `CONFIG_Q20_CAMERA_PROBE` | off | camera power and sensor ID probe on GSBI4 (`q20_cam=`), see below. Not run on a phone yet |
+| `CONFIG_Q20_CPUFREQ_MUX` | off | Krait clock switch between 1512 MHz (HFPLL), 756 MHz (HFPLL/2) and 384 MHz (PLL8) by the clock multiplexer alone (`q20_cpufreq=`), see below. Not run on a phone yet |
+| `CONFIG_Q20_SCREENOFF` | off | slower polls while the screen is blanked (`q20_screenoff=`), see below. Not run on a phone yet |
 | `CONFIG_BCMDHD_FW_PATH`, `CONFIG_BCMDHD_NVRAM_PATH` | `/mnt/vendor/q20-firmware/…`: the tmpfs Android fills at boot with the checked Wi-Fi files from the card's firmware area | `/vendor/etc/wifi/…`, where the Wi-Fi diagnostics ramdisk (`tools/wifi-diagnostics`) puts them |
 
 ### Finding the audio codec (test configuration)
@@ -80,6 +85,168 @@ goes off by itself, `echo off` at once. Its pin is not known yet, so it is a par
 `tools/audio-probe`. Without it the switch refuses. It also refuses until one stream has run
 through the codec since boot (the digital path ran with the amplifier off) and unless the pin
 is a GPIO output as BB10 left it; it writes only the pin's output value.
+
+### WFI in the idle loop (test configuration, not run on a phone yet)
+
+Every configuration has `CONFIG_Q20_NO_WFI`: the idle loop spins, so both cores stay busy at the
+clock BB10 left. On this SoC a WFI also starts whatever sequence the core's power controller
+(the SPM in its SAW2 block) is programmed for, and the L2's SPM may start its own; nothing in
+Linux programs them, so they are as BB10 left them. `CONFIG_Q20_IDLE`
+(`arch/arm/mach-msm/board-q20-idle.c`, patch 0092) reads them before it lets the loop execute WFI:
+
+| `q20_idle=` | What happens |
+|---|---|
+| `spin` (default) | nothing is read; the loop spins |
+| `survey` | read only, early in the boot (before CPU1 is released and before the GPIO chip is set up): SAW2 of CPU0 (`0x02089000`), CPU1 (`0x02099000`) and the L2 (`0x02012000`), registers +0x04-+0x2C (SPM_CTL at +0x20) and the sequence memory +0x80-+0xFC; TLMM GPIO 104 (the PMIC interrupt line of the reference design) and the ten direct-connect slots; logged as `q20: idle:` lines. The loop keeps spinning |
+| `wfi` | `survey`, then WFI through the stock cpuidle path of `pm-8x60.c` (`msm_arch_idle`), but only if the SPM of each possible core is off or starts at the clock-gating sequence `03 0F` and the L2's SPM is off. Otherwise it refuses with the three dumps in the log and the loop keeps spinning |
+
+Nothing is written to a SAW2, the TLMM or the PMIC: only the hlt counter of the idle loop
+changes, from 1 to 0 and back (so `hlt` on the command line and the debugfs file `nohlt`, which
+both turn WFI on without any check, are left alone). With the option built in, retention and both
+power collapse modes are marked unsupported in the sleep-mode table at every boot.
+
+`/proc/q20_idle` (root only; with `survey` or `wfi`) shows WFI entries and time per CPU
+(cpuidle state 0), the AP watchdog's pet count and the registers as found at boot and now;
+`echo wfi` checks again and switches WFI on, `echo spin` switches it off, `echo gpio [n]` samples a
+GPIO (default 104) every 20 ms for 10 s. While WFI is on, each other CPU gets an IPI every 10 s; a
+CPU that misses a round is logged and WFI goes off again.
+
+### Torch through the MAX77387 (test configuration)
+
+The Classic's flash and torch LED driver is a Maxim MAX77387 at 0x4A on the I2C bus of GSBI8,
+which also carries the NFC controller. BB10 switches its torch over I2C only.
+`CONFIG_Q20_TORCH` (`arch/arm/mach-msm/board-q20-torch.c`, patches 0096-0099; the bus is
+`board-q20-gsbi8.c`) is off unless the command line says so:
+
+| `q20_torch=` | What happens |
+|---|---|
+| `off` (default) | nothing is read or written |
+| `on` | at boot: LVS4 (PMIC 0x066, the chip's supply) read over SSBI; GSBI8 registered as I2C adapter 8 at 400 kHz once TLMM 36/37 are on function 1, its QUP clock holds the 24 MHz BB10 programs, PLL8 runs and GSBI8_CTRL carries I2C (GSBI8_CTRL is never written and PLL8 is not voted for); the chip's registers 0x00-0x0E, 0x10 and 0x11 read and logged. Then the LED class device `torch`. Nothing is written to the chip before the first switch-on, except 0x08 = `C0` when a trigger was left set at the handoff |
+
+The chip is written through one function that lets through BB10's values only: 0x08 `C0`/`F8`,
+0x06 `00`/`B2` (code 25, 101.6 mA, BB10's 100 mA; every brightness above 0 gives this level),
+0x07 and 0x0A-0x0C `00`, 0x10 `5F`, 0x11 `01`, 0x09 `C6`, 0x0D `CF`, plus one value BB10 does not
+use: 0x0E `7C`, the chip's one-shot torch timer at 22.5 s (BB10 writes `80`, timer off; 22.5 s is
+the longest the chip offers). The flash current registers 0x04/0x05 and the flash trigger bits of
+0x08 are never written; no pin, PMIC register, regulator or RPM request is touched. While lit the
+torch is re-triggered every 10 s: 0x08 `C0`, then, once STATUS2 reports the event done (after the
+ramp-down, about 7 ms), 0x08 `F8`, which starts a new event and a new timer; the LED dips for about
+15 ms. `C0` and `F8` written back to back do not restart the timer (seen on the phone: the LED went
+dark 22.5 s after the switch-on, STATUS2 0x44). When Linux stops (a panic or a hang, where I2C
+cannot be used) the chip ends the torch within 22.5 s of the last re-trigger. STATUS1/2 are read
+every second while lit, so an end by the chip shows as brightness 0 within about a second.
+
+Switching on is refused with LVS4 off, the battery at 5 % or less, overheating or at 45 C or more,
+the SoC at the warm level, CHIP_ID1 not 0x91, a flash current register not 0, a chip fault, or
+without the readings of `q20_batt=on` and `q20_thermal=ro|on`. The torch goes off after `limit_s`
+seconds (`/sys/class/leds/torch/limit_s`, 1-300, default 300; a lower value acts at once), on
+suspend, reboot and power off, and on a fault or a failed check while lit. `/proc/q20_torch`
+(root only) shows the state, the bus and chip registers and the counters; `echo read` reads the
+registers again, `echo chiptimer` lights the torch once without re-triggers so that the chip's
+timer must end it.
+
+### Camera power and sensor ID probe (test configuration, not run on a phone yet)
+
+`CONFIG_Q20_CAMERA_PROBE` (`arch/arm/mach-msm/board-q20-camera.c`, patches 0100-0101) is the first
+step towards the cameras: it powers one camera the way BB10 does, reads the sensor's identification
+over I2C and powers it down again. It sets up no CSI receiver, VFE or V4L2 device.
+
+| `q20_cam=` | What happens |
+|---|---|
+| `off` (default) | nothing is read or written |
+| `on` | at boot, nothing powered: GSBI4 registered as I2C adapter 4 at 100 kHz once TLMM 20/21 are on function 1, its QUP clock holds BB10's 24 MHz, PLL8 runs and GSBI4_CTRL carries I2C (never written; no PLL8 vote); the camera pins (TLMM 1, 4, 5, 20, 21, 22, 25), CAMCLK0/1, the RPM request and acknowledge words of L12/L16 and their PMIC enable bits read and logged; `/proc/q20_cam` (root only) |
+
+Power is applied only by `echo probe rear > /proc/q20_cam` or `echo probe front > /proc/q20_cam`.
+The power tables follow BB10's camera platform and sensor libraries:
+
+| Camera | Power-up | ID read | Power-down |
+|---|---|---|---|
+| rear (S5K3H7 or OV8835 at 0x10, TI DRV201 lens driver at 0x0E) | TLMM 1 and 25 low; TLMM 22 (CAM_1V8_EN) high; RPM L16 (2.825 V) and L12 (1.25 V); CAMCLK1 at 16 MHz on TLMM 4 function 2; TLMM 25 high; 5 ms | S5K3H7: 16-bit register 0x0000 = 0x3087 (or 0x0032); OV8835, 350 us later: 0x300A/0x300B = 0x88/0x30; then the DRV201's STATUS (0x05; it has no ID register), logged only | 50 us; TLMM 25 low; L12, L16 off; CAMCLK1 off; TLMM 22 low; the reset pins back as found |
+| front (A2030 = Aptina MT9D015 at 0x36) | TLMM 25 and 1 low, 1 ms; TLMM 22 high; RPM L16; CAMCLK0 at 16 MHz on TLMM 5 function 1; TLMM 1 high 1 ms, low 2 ms, high 5 ms | 16-bit register 0x3000 = 0x1501 | TLMM 1 low, 5 ms; L16 off; CAMCLK0 off; TLMM 22 low; the reset pins back as found |
+
+The one deliberate difference from BB10 is the 5 ms after the rear reset release for both rear
+sensors (BB10 waits only for the OV8835). The RPM words are BB10's: L16_0/1 `0x00AB1B28`
+`0x0010012C` and L12_0/1 `0x009312D0` `0` while a camera runs, `0x00800000` `0x00100000` and
+`0x00800000` `0` closed. One regulator per request, polled for the answer as `q20_mmfab=` does,
+and then the PMIC enable bit is read until it follows (at most 20 ms). CAMCLK MD/NS must already
+hold BB10's 16 MHz values (`0x1F9`, `0xFA00C002`); only the M/N, root and branch bits of CC are
+written. The I2C side is one function that sends a register pointer from a fixed table and reads;
+no sensor or DRV201 register is written.
+
+A probe is refused unless everything is found as BB10 leaves it with the cameras closed (TLMM 22 an
+output at 0, the reset and MCLK pins inputs, CAMCLK0/1 off, PLL8 running, the closed RPM words, the
+PMIC enable bits of L12/L16 clear, no RPM answer waiting). It is also refused less than 1 s after
+the last probe, during reboot or suspend, and until the next boot after an RPM request got no
+answer or another request's answer (a rail may then stay on until that boot) or after a switch-on
+was rejected. No step and no read
+starts later than 2 s after the first power step, an hrtimer at 3 s and the panic notifier switch the
+reset pins, the MCLK and TLMM 22 off, and the first failed step ends the power-up. TLMM 2, 3 and 91
+are never accessed. `cat /proc/q20_cam` shows the state as found at boot and at the last read, the
+last probe with every step and its time, the tables and the counters; `echo read` reads the state
+again (no write). The tables `q20_cam_up_rear`, `q20_cam_up_front`, `q20_cam_down_rear` and
+`q20_cam_down_front` at the top of the file are where order and delays change; `check-image.py`
+checks the pin, RPM and I2C tables (item 8c).
+
+### Krait clock switch (test configuration, not run on a phone yet)
+
+`CONFIG_Q20_CPUFREQ_MUX` (`arch/arm/mach-msm/board-q20-cpufreq.c`, patch 0102) moves both cores
+between the clock BB10 left (1512 MHz on each core's HFPLL) and PLL8 (384 MHz), or HFPLL/2
+(756 MHz), with each core's clock multiplexer alone. No cpufreq driver is registered.
+
+| `q20_cpufreq=` | What happens |
+|---|---|
+| `off` (default) | nothing is read or written |
+| `on` | at boot: each core's L2CPMR, AUX_CLK_SEL, HFPLL and SAW2 VCTL read and logged; `/proc/q20_cpufreq` (root only). The cores stay at 1512 MHz |
+
+`echo 384`, `echo 756` or `echo 1512 > /proc/q20_cpufreq` switches every online core, each from
+itself (`smp_call_function_single`), with the writes of `acpuclock-krait.c`'s
+`set_sec_clk_src()` and `set_pri_clk_src()` to its L2CPMR (L2 indirect `0x4501`, `0x5501`): once
+per core the secondary mux to AUX (`AUX_CLK_SEL` is already 3, PLL8) with SECCLKAGD around it,
+then the primary mux (0 PLL8, 1 HFPLL, 2 HFPLL/2); 1512 and 756 MHz pass through 384 MHz. Every
+write is read back; a field that differs puts the core back on the HFPLL and no switch is made
+until the next boot. Before every switch, read only: AUX_CLK_SEL 3 and HFPLL MODE 7, L `0x38` on
+both cores, SAW2 VCTL `0xa4` (1150 mV) or more, and PLL8 running before a move onto it. No
+voltage, HFPLL, L2, RPM, SPM or PLL vote is written: in this phone's fast PVS column 384 MHz needs
+850 mV and 756 MHz 975 mV, so the core runs above its table voltage, and BB10 itself parks a core
+on PLL8 at its present voltage on every clock change. `udelay`, `sched_clock` and the clock
+events run from the TMR block (DGT, GPT), not from the CPU clock, so the watchdog pets and the
+idle loop keep their times. `cat` shows each core's mux state and clock, the checks, the switch
+counts, the time at each clock and the last switches; a reboot puts the cores back on 1512 MHz.
+`echo cpu > /proc/q20_clk` measures the real core clocks independently.
+
+### Slower polls while the screen is blanked (test configuration, not run on a phone yet)
+
+`CONFIG_Q20_SCREENOFF` (`arch/arm/mach-msm/board-q20-screenoff.c`, patch 0103) lengthens the
+board drivers' polls while the panel backlight is at 0, the screen-off signal the kernel already
+gets (Android's lights HAL writes `lcd-backlight`; q20fb has no `fb_blank`, and none is added: no
+panel command, no rail).
+
+| `q20_screenoff=` | What happens |
+|---|---|
+| `off` (default) | every poll as before |
+| `on` | while blanked: keypad work every 40 ms (20 ms) with the key matrix every 200 ms and the power, volume and mute keys every 40 ms (as before; the power key reaches Linux only through this poll), no PMIC block rotation; no display refresh frame, the timer looking every 2 s (1 s); holster switch 500 ms (200 ms); USB watch and TSENS 10 s (2 s); fuel gauge 60 s (10 s). Normal again when the backlight leaves 0, and for 5 s after a key or side key event. `/proc/q20_screenoff` (root only) |
+
+The AP, PMIC and TrustZone watchdog pets are not changed, and nothing in the file touches hardware.
+The drivers call the hooks of `mach/q20_screenoff.h` on the lines that held the intervals; without
+the option the hooks are macros that give back the old expressions and the header declares
+nothing, so those drivers compile to the same code and the release kernel stays byte for byte the
+same. `cat /proc/q20_screenoff` shows the state, the intervals, the blank/unblank cycles and the
+polls counted per hook with the screen on and blanked; `echo blank` and `echo unblank` test it
+without Android.
+
+### CPU clock survey (`/proc/q20_clk`, read only)
+
+No CPU frequency driver runs: both Kraits and the L2 stay at the clock BB10 left. The file of
+`board-q20-clkmeas.c` (`CONFIG_Q20_CLK_MEASURE`, both Android configurations; present with
+`q20_clkmeas=on` or `q20_mmfab=`) has a read-only survey of it: `echo cpu > /proc/q20_clk` reads the
+HFPLL mode, L, M, N and status of both cores and the L2, the L2CPMR multiplexer words (primary and
+secondary source), the AUX source selects, SAW2 ID, status and VCTL of both cores (the core
+voltages), the PTE fuse word (speed bin and PVS) and `loops_per_jiffy`, and measures krait0,
+krait1 and l2 with the clock counter; with `q20_rail_pmic=on` it also reads the PM8922 S3, S5, S6,
+S8, L23 and L24 registers over SSBI. `cat /proc/q20_clk` shows the results after the clock table.
+The measurement writes only the debug multiplexer and counter registers (CLK_TEST, PDM_CLK_NS,
+RINGOSC_NS, RINGOSC_TCXO_CTL, GCC_APCS_CLK_DIAG), each saved first and put back; no PLL, mux,
+SAW2, PMIC or RPM write.
 
 A defconfig of the base tree (for example `blue_mint_defconfig`) builds the
 unpatched base commit, which is useful for checking the toolchain.

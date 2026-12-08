@@ -1,0 +1,637 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: Q20: slower polls while the screen is blanked
+ (q20_screenoff=on)
+
+Stage (a) of screen-off idle: with WFI in the idle loop, the polls of
+the board drivers are what keeps the cores awake with the screen off.
+
+The screen-off signal is the one the kernel already gets: Android's
+lights HAL sets lcd-backlight to 0, and board-q20-input.c's backlight
+work reports a level of 0, or the first level after 0, once the
+backlight driver took it.  q20fb gets no blank call and none is
+added; no panel command and no rail is touched.
+
+With q20_screenoff=on, while blanked:
+- keypad work every 40 ms (20): the power, volume and mute keys,
+  which reach Linux only through this poll of the PMIC interrupt
+  status, are read at every poll, i.e. every 40 ms as before; the key
+  matrix every 5th poll (200 ms); no PMIC block rotation.  A key
+  event gives 5 s of normal polling;
+- display refresh timer: no frame, a look every 2 s (1 s);
+- holster switch 500 ms (200), USB watch 10 s (2), TSENS 10 s (2),
+  fuel gauge 60 s (10).
+Everything is normal again when the backlight leaves 0.  The AP,
+PMIC and TrustZone watchdog pets are not changed.
+
+The drivers call the hooks of mach/q20_screenoff.h on the lines that
+held the intervals, and include it in place of a blank line, so no
+line moves.  Without CONFIG_Q20_SCREENOFF the hooks are macros that
+give back the old expressions and the header declares nothing, so
+those drivers compile to the same code and the same local symbol
+names: the release kernel stays byte for byte the same.
+/proc/q20_screenoff (root) shows the state, the intervals, the cycles
+and the polls counted per hook; "echo blank|unblank" tests it without
+Android.  Only the test configuration can select the option.
+---
+ arch/arm/mach-msm/Kconfig                      |  18 ++
+ arch/arm/mach-msm/Makefile                     |   1 +
+ arch/arm/mach-msm/board-q20-batt.c             |   6 +-
+ arch/arm/mach-msm/board-q20-display.c          |   6 +-
+ arch/arm/mach-msm/board-q20-input.c            |  14 +-
+ arch/arm/mach-msm/board-q20-screenoff.c        | 315 +++++++++++++++++++++++++
+ arch/arm/mach-msm/board-q20-sensors.c          |   4 +-
+ arch/arm/mach-msm/board-q20-usbwatch.c         |   4 +-
+ arch/arm/mach-msm/include/mach/q20_screenoff.h |  55 +++++
+ 9 files changed, 406 insertions(+), 17 deletions(-)
+ create mode 100644 arch/arm/mach-msm/board-q20-screenoff.c
+ create mode 100644 arch/arm/mach-msm/include/mach/q20_screenoff.h
+
+diff --git a/arch/arm/mach-msm/Kconfig b/arch/arm/mach-msm/Kconfig
+index eee6c60..202e752 100644
+--- a/arch/arm/mach-msm/Kconfig
++++ b/arch/arm/mach-msm/Kconfig
+@@ -1567,6 +1567,24 @@ config Q20_CPUFREQ_MUX
+ 	  CPU clock scaling only: visible only with the test initramfs built
+ 	  in.  See arch/arm/mach-msm/board-q20-cpufreq.c.
+ 
++config Q20_SCREENOFF
++	bool "Q20: slower polls while the screen is blanked (test aid)"
++	depends on INITRAMFS_SOURCE="/src/q20-initramfs-test/initramfs.list"
++	depends on MACH_BB_CLASSIC
++	help
++	  Builds board-q20-screenoff.c.  With q20_screenoff=on on the
++	  command line, while the panel backlight is at 0 the keypad poll
++	  runs every 40 ms with the key matrix every 200 ms (the power key
++	  is still read every 40 ms), the display timer sends no frame, the
++	  holster switch is read every 500 ms, the USB watch and TSENS every
++	  10 s and the fuel gauge every 60 s.  Normal again when the
++	  backlight comes back and for 5 s after a key.  The watchdog pets
++	  are not changed; nothing here touches hardware.  Without the
++	  option the hooks in those drivers compile to what they were.
++	  /proc/q20_screenoff (root).  For bringing up screen-off idle only:
++	  visible only with the test initramfs built in.  See
++	  arch/arm/mach-msm/board-q20-screenoff.c.
++
+ endif
+ 
+ config MSM_STACKED_MEMORY
+diff --git a/arch/arm/mach-msm/Makefile b/arch/arm/mach-msm/Makefile
+index 0a8a866..3b10ea0 100644
+--- a/arch/arm/mach-msm/Makefile
++++ b/arch/arm/mach-msm/Makefile
+@@ -362,6 +362,7 @@ obj-$(CONFIG_Q20_GSBI8_I2C) += board-q20-gsbi8.o
+ obj-$(CONFIG_Q20_TORCH) += board-q20-torch.o
+ obj-$(CONFIG_Q20_CAMERA_PROBE) += board-q20-camera.o
+ obj-$(CONFIG_Q20_CPUFREQ_MUX) += board-q20-cpufreq.o
++obj-$(CONFIG_Q20_SCREENOFF) += board-q20-screenoff.o
+ 
+ CFLAGS_msm_vibrator.o += -Idrivers/staging/android
+ CFLAGS_board-9615.o += -Idrivers/usb/gadget
+diff --git a/arch/arm/mach-msm/board-q20-batt.c b/arch/arm/mach-msm/board-q20-batt.c
+index c3b0102..9069168 100644
+--- a/arch/arm/mach-msm/board-q20-batt.c
++++ b/arch/arm/mach-msm/board-q20-batt.c
+@@ -182,7 +182,7 @@
+ #include <mach/irqs.h>
+ #include <mach/msm_iomap.h>
+ #include <mach/clk-provider.h>
+-
++#include <mach/q20_screenoff.h>
+ #include "clock-local.h"
+ 
+ #define Q20B_SSBI_BUS_NAME	"msm_ssbi.0"	/* board-q20-tft.c */
+@@ -2133,7 +2133,7 @@ static void q20b_work_fn(struct work_struct *w)
+ 	mutex_unlock(&q20b_lock);
+ 	if (q20b_psy_up)
+ 		q20b_report();
+-	queue_delayed_work(q20b_wq, &q20b_work, q20b_poll_s * HZ);
++	queue_delayed_work(q20b_wq, &q20b_work, q20_so_s(Q20_SO_BATT, q20b_poll_s) * HZ);
+ }
+ 
+ static void q20t_work_fn(struct work_struct *w)
+@@ -2145,7 +2145,7 @@ static void q20t_work_fn(struct work_struct *w)
+ 			    q20t.cal_src == Q20T_CAL_NONE ? Q20T_EST_MARGIN : 0);
+ 	q20t_act();
+ 	mutex_unlock(&q20b_lock);
+-	queue_delayed_work(q20b_wq, &q20t_work, msecs_to_jiffies(Q20T_PERIOD_MS));
++	queue_delayed_work(q20b_wq, &q20t_work, msecs_to_jiffies(q20_so_ms(Q20_SO_TSENS, Q20T_PERIOD_MS)));
+ }
+ 
+ /* ======================================================================== */
+diff --git a/arch/arm/mach-msm/board-q20-display.c b/arch/arm/mach-msm/board-q20-display.c
+index 5e97bea..c448b3d 100644
+--- a/arch/arm/mach-msm/board-q20-display.c
++++ b/arch/arm/mach-msm/board-q20-display.c
+@@ -192,7 +192,7 @@
+ #include <asm/ptrace.h>
+ #include <mach/irqs.h>
+ #include <mach/q20_gpu.h>
+-
++#include <mach/q20_screenoff.h>
+ #include "board-q20-display-panel.h"
+ #include "board-q20-display-logo.h"
+ 
+@@ -2730,7 +2730,7 @@ static void q20_fb_refresh_fn(struct work_struct *work)
+ 		if (!idle)
+ 			q->n_auto_skip++;
+ 	}
+-	if (q->auto_refresh && idle) {
++	if (q->auto_refresh && idle && q20_so_fb_frame()) {
+ 		q20_fb_frame(false);
+ 		if (q->fail_run >= 2) {
+ 			q->auto_refresh = false;
+@@ -2739,7 +2739,7 @@ static void q20_fb_refresh_fn(struct work_struct *work)
+ 	}
+ 	if (q->auto_refresh)
+ 		schedule_delayed_work(&q->refresh_work,
+-				      msecs_to_jiffies(ms < 20 ? 20 : ms));
++				      msecs_to_jiffies(q20_so_ms(Q20_SO_FB, ms < 20 ? 20 : ms)));
+ 	mutex_unlock(&q->lock);
+ }
+ 
+diff --git a/arch/arm/mach-msm/board-q20-input.c b/arch/arm/mach-msm/board-q20-input.c
+index 9a4d531..d37034c 100644
+--- a/arch/arm/mach-msm/board-q20-input.c
++++ b/arch/arm/mach-msm/board-q20-input.c
+@@ -169,7 +169,7 @@
+ #include <mach/irqs.h>
+ #include <mach/msm_iomap.h>
+ #include <mach/clk-provider.h>
+-
++#include <mach/q20_screenoff.h>
+ #include "clock-local.h"
+ 
+ #define Q20_IN_SSBI_BUS_NAME	"msm_ssbi.0"	/* board-q20-tft.c */
+@@ -1029,7 +1029,7 @@ static void q20_kbd_poll_sides(void)
+ 		input_sync(q20_kbd_side_input);
+ 	}
+ 	/* and one of all the blocks in turn, to find a key that is elsewhere */
+-	q20_kbd_block(q20_kbd_blk_next, NULL);
++	if (q20_so_rotate()) q20_kbd_block(q20_kbd_blk_next, NULL);
+ 	q20_kbd_blk_next = (q20_kbd_blk_next + 1) % Q20_PM_IRQ_BLOCKS;
+ }
+ 
+@@ -1078,22 +1078,22 @@ static void q20_kbd_work_fn(struct work_struct *work)
+ 		unsigned long events = q20_kbd_events;
+ 
+ 		q20_kbd_polls++;
+-		q20_kbd_poll_matrix();
++		if (q20_so_matrix(q20_kbd_polls)) q20_kbd_poll_matrix();
+ 		if (q20_kbd_mode == Q20_KBD_FULL) {
+ 			if (!q20_kbd_sides_ready) {
+ 				q20_kbd_sides_as_found();
+ 				first = true;
+-			} else if (!(q20_kbd_polls & 1)) {
++			} else if (q20_so_sides(q20_kbd_polls)) {
+ 				q20_kbd_poll_sides();
+ 			}
+ 		}
+ 		if (q20_kbd_events != events)
+-			q20_kbl_activity();
++			q20_kbl_activity(), q20_so_key();
+ 		q20_kbd_poll_us = ktime_us_delta(ktime_get(), t0);
+ 		if (!first && q20_kbd_poll_us > q20_kbd_poll_us_max)
+ 			q20_kbd_poll_us_max = q20_kbd_poll_us;
+ 		queue_delayed_work(q20_in_wq, &q20_kbd_work,
+-				   msecs_to_jiffies(Q20_KBD_PERIOD_MS));
++				   msecs_to_jiffies(q20_so_ms(Q20_SO_KBD, Q20_KBD_PERIOD_MS)));
+ 	}
+ 	mutex_unlock(&q20_kbd_lock);
+ }
+@@ -2980,7 +2980,7 @@ static void q20_bl_work_fn(struct work_struct *work)
+ 
+ 		q20_bl_set = level;
+ 		if (!level || was_off)
+-			q20_kbl_screen(level != 0);
++			q20_kbl_screen(level != 0), q20_so_screen(level != 0);
+ 	}
+ 	q20_in_trace("bl %d -> level %d: %d", b, level, rc);
+ 	if (q20_bl_log || rc) {
+diff --git a/arch/arm/mach-msm/board-q20-screenoff.c b/arch/arm/mach-msm/board-q20-screenoff.c
+new file mode 100644
+index 0000000..d1c1f56
+--- /dev/null
++++ b/arch/arm/mach-msm/board-q20-screenoff.c
+@@ -0,0 +1,315 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright The bb2droid Authors */
++/*
++ * BlackBerry Classic (Q20): screen-off idle, stage (a): slower polls while the
++ * screen is blanked (CONFIG_Q20_SCREENOFF, test configuration only).
++ *
++ *   q20_screenoff=off   (default) every poll as before
++ *   q20_screenoff=on    slower polls while the panel backlight is at 0
++ *
++ * The screen-off signal is the one this kernel already gets: Android's lights
++ * HAL writes /sys/class/leds/lcd-backlight/brightness, and board-q20-input.c
++ * calls q20_so_screen() when its write of level 0 (blank) or of the first
++ * level after 0 (unblank) to the backlight driver succeeded.  The display
++ * gets no FBIOBLANK (q20fb has no fb_blank: Android's composer here does not
++ * blank the framebuffer), and nothing here adds one: no panel command and no
++ * panel or backlight rail is touched; the backlight itself is Android's.
++ *
++ * While blanked (and not within 5 s of a key event), the polls of the
++ * drivers run at these intervals (mach/q20_screenoff.h has the hooks):
++ *
++ *   poll                        screen on        blanked
++ *   keypad work (input)         20 ms            40 ms
++ *     key matrix                every poll       every 5th poll (200 ms)
++ *     power, volume, mute keys  every 2nd poll   every poll (40 ms, as before)
++ *     PMIC block rotation       every 2nd poll   not read
++ *   display refresh frame       1 s (idle_ms)    no frame; the timer looks again every 2 s
++ *   holster switch              200 ms           500 ms
++ *   USB port watch              2 s              10 s
++ *   TSENS and thermal policy    2 s              10 s
++ *   fuel gauge and charger      10 s (poll=)     60 s
++ *
++ * Why these values:
++ *   - the power key reaches Linux only through the keypad work, which reads
++ *     the PMIC interrupt real-time status (block 6 bit 3) every second poll,
++ *     i.e. every 40 ms; no PMIC interrupt is used.  It stays at 40 ms, so the
++ *     power key wakes the screen as before.  The key matrix (an SSBI round
++ *     of 14 reads and two writes of the scan bit) drops to 200 ms: Android
++ *     does not wake on letter keys, and a key held 200 ms is still seen; the
++ *     first key or side key event gives 5 s of normal polling.  The rotation
++ *     through all 32 PMIC blocks only looks for unknown keys;
++ *   - the panel is a command-mode panel that keeps its image; with the
++ *     backlight at 0 a refresh frame shows nothing.  The timer keeps running
++ *     every 2 s without a frame, so a console or a dead composer shows again
++ *     within 2 s of the unblank; Android pushes its own frames when it turns
++ *     the screen on;
++ *   - holster: 500 ms keeps opening the holster a prompt wake;
++ *   - the USB watch acts after the host has suspended the port for 20 s
++ *     (q20_usb_replug=) and measures that in jiffies, so 10 s steps keep its
++ *     decision;
++ *   - TSENS: a phone with the screen off heats slowly; the policy's two
++ *     readings at 110 C before the emergency restart then take 20 s;
++ *   - the fuel gauge itself averages; BB10's battery manager polls every
++ *     120 s with the screen off.  echo poll > /proc/q20_batt reads at once.
++ * Never changed: the AP watchdog (10 s), PMIC watchdog (20 s) and TrustZone
++ * watchdog (240 s) pets, touch and trackpad, the sensors (Android drives
++ * them), the torch, the vibrator, audio.
++ *
++ * Back to normal at once when the backlight leaves 0, with echo unblank, and
++ * for 5 s after a key or side key event while blanked.  A work already
++ * waiting on its blanked interval runs once more after it (at most 2 s for
++ * the display, 10 s for USB and TSENS, 60 s for the gauge) and then at the
++ * normal one.
++ *
++ * Nothing here reads or writes hardware: no register, PMIC, regulator, RPM
++ * or clock.  /proc/q20_screenoff (root): state, intervals, blank/unblank
++ * cycles and times, the polls counted per hook on and off, and
++ * echo blank|unblank to test without Android.  Hidden unless the test
++ * initramfs is built in.
++ */
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/jiffies.h>
++#include <linux/ktime.h>
++#include <linux/hrtimer.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/uaccess.h>
++
++#include <asm/mach-types.h>
++#include <mach/q20_screenoff.h>
++
++#define Q20_SO_KEY_HOLD_MS	5000
++#define Q20_SO_MATRIX_EVERY	5	/* blanked: the key matrix every 5th keypad poll */
++
++struct q20_so_poll_def {
++	const char *name;
++	unsigned int slow;	/* blanked interval (ms, s for the gauge) */
++	const char *unit;
++};
++
++/* The blanked intervals.  Changing one here is all it takes. */
++static const struct q20_so_poll_def q20_so_polls[Q20_SO_NPOLLS] = {
++	[Q20_SO_KBD]   = { "keypad",  40,    "ms" },
++	[Q20_SO_FB]    = { "display", 2000,  "ms" },
++	[Q20_SO_HALL]  = { "holster", 500,   "ms" },
++	[Q20_SO_USB]   = { "usb",     10000, "ms" },
++	[Q20_SO_TSENS] = { "tsens",   10000, "ms" },
++	[Q20_SO_BATT]  = { "gauge",   60,    "s" },
++};
++
++static bool q20_so_enabled;
++
++static int __init q20_so_setup(char *p)
++{
++	if (p && !strcmp(p, "on"))
++		q20_so_enabled = true;
++	else if (p && !strcmp(p, "off"))
++		q20_so_enabled = false;
++	else
++		pr_warn("q20: screenoff: q20_screenoff=%s ignored: off or on\n", p ? p : "");
++	return 0;
++}
++early_param("q20_screenoff", q20_so_setup);
++
++static DEFINE_SPINLOCK(q20_so_lock);
++static bool q20_so_blanked;
++static bool q20_so_held;			/* a key event while blanked */
++static unsigned long q20_so_hold_until;		/* jiffies */
++static const char *q20_so_by = "-";		/* what set the last state */
++static ktime_t q20_so_changed, q20_so_blank_start;
++static s64 q20_so_blank_ms;
++static unsigned long q20_so_blanks, q20_so_unblanks, q20_so_keys;
++static unsigned int q20_so_last[Q20_SO_NPOLLS];
++static unsigned long q20_so_calls_on[Q20_SO_NPOLLS], q20_so_calls_off[Q20_SO_NPOLLS];
++static unsigned long q20_so_matrix_skipped, q20_so_frames_skipped;
++
++/* Blanked, and no key event in the last 5 s. */
++static bool q20_so_slow(void)
++{
++	if (!q20_so_enabled || !ACCESS_ONCE(q20_so_blanked))
++		return false;
++	if (ACCESS_ONCE(q20_so_held) && time_before(jiffies, ACCESS_ONCE(q20_so_hold_until)))
++		return false;
++	return true;
++}
++
++static unsigned int q20_so_pick(enum q20_so_poll p, unsigned int normal)
++{
++	bool slow;
++
++	if (p >= Q20_SO_NPOLLS)
++		return normal;
++	slow = q20_so_slow();
++	if (slow)
++		q20_so_calls_off[p]++;
++	else
++		q20_so_calls_on[p]++;
++	q20_so_last[p] = slow && q20_so_polls[p].slow > normal ? q20_so_polls[p].slow : normal;
++	return q20_so_last[p];
++}
++
++unsigned int q20_so_ms(enum q20_so_poll p, unsigned int ms)
++{
++	return q20_so_pick(p, ms);
++}
++
++int q20_so_s(enum q20_so_poll p, int s)
++{
++	return s > 0 ? (int)q20_so_pick(p, s) : s;
++}
++
++bool q20_so_matrix(unsigned long poll)
++{
++	if (!q20_so_slow() || !(poll % Q20_SO_MATRIX_EVERY))
++		return true;
++	q20_so_matrix_skipped++;
++	return false;
++}
++
++bool q20_so_sides(unsigned long poll)
++{
++	return q20_so_slow() || !(poll & 1);
++}
++
++bool q20_so_rotate(void)
++{
++	return !q20_so_slow();
++}
++
++bool q20_so_fb_frame(void)
++{
++	if (!q20_so_slow())
++		return true;
++	q20_so_frames_skipped++;
++	return false;
++}
++
++void q20_so_key(void)
++{
++	unsigned long flags;
++
++	if (!q20_so_enabled || !ACCESS_ONCE(q20_so_blanked))
++		return;
++	spin_lock_irqsave(&q20_so_lock, flags);
++	q20_so_keys++;
++	q20_so_hold_until = jiffies + msecs_to_jiffies(Q20_SO_KEY_HOLD_MS);
++	q20_so_held = true;
++	spin_unlock_irqrestore(&q20_so_lock, flags);
++}
++
++static void q20_so_set(bool blank, const char *by)
++{
++	unsigned long flags;
++	bool changed;
++	ktime_t now = ktime_get();
++
++	spin_lock_irqsave(&q20_so_lock, flags);
++	changed = q20_so_blanked != blank;
++	if (changed) {
++		if (blank) {
++			q20_so_blanks++;
++			q20_so_blank_start = now;
++		} else {
++			q20_so_unblanks++;
++			q20_so_blank_ms += ktime_to_ms(ktime_sub(now, q20_so_blank_start));
++		}
++		q20_so_blanked = blank;
++		q20_so_held = false;
++		q20_so_changed = now;
++		q20_so_by = by;
++	}
++	spin_unlock_irqrestore(&q20_so_lock, flags);
++	if (changed)
++		pr_info("q20: screenoff: %s (%s): polls %s\n", blank ? "blanked" : "unblanked", by,
++			blank ? "slower (see /proc/q20_screenoff)" : "back to normal");
++}
++
++void q20_so_screen(bool on)
++{
++	if (q20_so_enabled)
++		q20_so_set(!on, on ? "backlight on" : "backlight 0");
++}
++
++/* ======================================================================== */
++/* /proc/q20_screenoff                                                      */
++/* ======================================================================== */
++
++static int q20_so_proc_show(struct seq_file *m, void *v)
++{
++	ktime_t now = ktime_get();
++	s64 blank_ms = q20_so_blank_ms;
++	int i;
++
++	if (q20_so_blanked)
++		blank_ms += ktime_to_ms(ktime_sub(now, q20_so_blank_start));
++	seq_printf(m, "state: %s%s, set by %s %lld ms ago\n",
++		   q20_so_blanked ? "blanked" : "screen on",
++		   q20_so_blanked ? (q20_so_slow() ? ", polls slower" :
++				     ", normal polls for 5 s after a key") : ", normal polls",
++		   q20_so_by, ktime_to_ms(ktime_sub(now, q20_so_changed)));
++	seq_printf(m, "cycles: blanked %lu, unblanked %lu, key events while blanked %lu, blanked for %lld ms in all\n",
++		   q20_so_blanks, q20_so_unblanks, q20_so_keys, blank_ms);
++	for (i = 0; i < Q20_SO_NPOLLS; i++)
++		seq_printf(m, "poll %-8s last interval %u %s (blanked %u %s); runs screen on %lu, blanked %lu\n",
++			   q20_so_polls[i].name, q20_so_last[i], q20_so_polls[i].unit,
++			   q20_so_polls[i].slow, q20_so_polls[i].unit,
++			   q20_so_calls_on[i], q20_so_calls_off[i]);
++	seq_printf(m, "keypad: blanked, the key matrix every %d polls (%lu skipped), power/volume/mute every poll, no PMIC block rotation; display frames skipped %lu\n",
++		   Q20_SO_MATRIX_EVERY, q20_so_matrix_skipped, q20_so_frames_skipped);
++	seq_puts(m, "not changed: AP, PMIC and TrustZone watchdog pets, touch, trackpad, sensors, torch, vibrator, audio\n");
++	return 0;
++}
++
++static int q20_so_proc_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, q20_so_proc_show, NULL);
++}
++
++static ssize_t q20_so_proc_write(struct file *file, const char __user *ubuf,
++				 size_t count, loff_t *ppos)
++{
++	char buf[16], *s;
++	size_t n = min(count, sizeof(buf) - 1);
++
++	if (copy_from_user(buf, ubuf, n))
++		return -EFAULT;
++	buf[n] = 0;
++	s = strim(buf);
++	if (!strcmp(s, "blank"))
++		q20_so_set(true, "echo blank");
++	else if (!strcmp(s, "unblank"))
++		q20_so_set(false, "echo unblank");
++	else
++		return -EINVAL;
++	return count;
++}
++
++static const struct file_operations q20_so_proc_fops = {
++	.owner = THIS_MODULE,
++	.open = q20_so_proc_open,
++	.read = seq_read,
++	.write = q20_so_proc_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static int __init q20_so_init(void)
++{
++	if (!machine_is_bb_classic())
++		return 0;
++	if (!q20_so_enabled) {
++		pr_info("q20: screenoff: off (q20_screenoff=on for slower polls while blanked)\n");
++		return 0;
++	}
++	q20_so_changed = ktime_get();
++	if (!proc_create("q20_screenoff", S_IRUSR | S_IWUSR, NULL, &q20_so_proc_fops))
++		pr_err("q20: screenoff: no /proc/q20_screenoff\n");
++	pr_info("q20: screenoff: on: polls slower while the backlight is at 0 (keypad 40 ms with the matrix every 200 ms, display no frame, holster 500 ms, USB 10 s, TSENS 10 s, gauge 60 s); the watchdog pets are not changed\n");
++	return 0;
++}
++/* core_initcall: before the drivers that poll start (none asks before then). */
++core_initcall(q20_so_init);
+diff --git a/arch/arm/mach-msm/board-q20-sensors.c b/arch/arm/mach-msm/board-q20-sensors.c
+index a4d0a11..8ab6996 100644
+--- a/arch/arm/mach-msm/board-q20-sensors.c
++++ b/arch/arm/mach-msm/board-q20-sensors.c
+@@ -106,7 +106,7 @@
+ #include <mach/irqs.h>
+ #include <mach/msm_iomap.h>
+ #include <mach/clk-provider.h>
+-
++#include <mach/q20_screenoff.h>
+ #include "clock-local.h"
+ #include "board-q20-sensors.h"
+ 
+@@ -723,7 +723,7 @@ static void q20s_hall_fn(struct work_struct *work)
+ 				q20s_hall_state ? "in (SW_LID 1)" : "out (SW_LID 0)");
+ 	}
+ 	q20s_hall_last = level;
+-	schedule_delayed_work(&q20s_hall_work, msecs_to_jiffies(Q20S_HALL_MS));
++	schedule_delayed_work(&q20s_hall_work, msecs_to_jiffies(q20_so_ms(Q20_SO_HALL, Q20S_HALL_MS)));
+ }
+ 
+ static noinline void __init q20s_hall_init(void)
+diff --git a/arch/arm/mach-msm/board-q20-usbwatch.c b/arch/arm/mach-msm/board-q20-usbwatch.c
+index c2c4d39..c7e7119 100644
+--- a/arch/arm/mach-msm/board-q20-usbwatch.c
++++ b/arch/arm/mach-msm/board-q20-usbwatch.c
+@@ -52,7 +52,7 @@
+ #include <linux/usb/msm_hsusb.h>
+ #include <linux/usb/msm_hsusb_hw.h>
+ #include <asm/mach-types.h>
+-
++#include <mach/q20_screenoff.h>
+ #define Q20_UW_PERIOD_MS	2000
+ #define Q20_UW_PORTSC_SUSP	BIT(7)
+ #define Q20_UW_MAX_WAIT		320
+@@ -157,7 +157,7 @@ static void q20_uw_work_fn(struct work_struct *work)
+ 	q20_uw_suspended = false;
+ 	q20_uw_awake = jiffies;
+ again:
+-	schedule_delayed_work(&q20_uw_work, msecs_to_jiffies(Q20_UW_PERIOD_MS));
++	schedule_delayed_work(&q20_uw_work, msecs_to_jiffies(q20_so_ms(Q20_SO_USB, Q20_UW_PERIOD_MS)));
+ }
+ 
+ static int __init q20_uw_init(void)
+diff --git a/arch/arm/mach-msm/include/mach/q20_screenoff.h b/arch/arm/mach-msm/include/mach/q20_screenoff.h
+new file mode 100644
+index 0000000..7278378
+--- /dev/null
++++ b/arch/arm/mach-msm/include/mach/q20_screenoff.h
+@@ -0,0 +1,55 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Copyright The bb2droid Authors */
++/*
++ * BlackBerry Classic (Q20): the hooks of the screen-off idle
++ * (board-q20-screenoff.c, CONFIG_Q20_SCREENOFF, test configuration only) in
++ * the drivers that poll.
++ *
++ * Without the option every hook is a macro that gives back what the driver
++ * does without it, and this header declares nothing at all: not even an
++ * inline function or an enum, whose declarations would renumber the compiler's
++ * local symbols (bar.26840 -> bar.26874 in kallsyms), so the release kernel
++ * stays byte for byte the same.
++ */
++#ifndef __ARCH_ARM_MACH_MSM_Q20_SCREENOFF_H
++#define __ARCH_ARM_MACH_MSM_Q20_SCREENOFF_H
++
++#ifdef CONFIG_Q20_SCREENOFF
++#include <linux/types.h>
++
++enum q20_so_poll {
++	Q20_SO_KBD,	/* board-q20-input.c: keypad and PMIC key status poll (ms) */
++	Q20_SO_FB,	/* board-q20-display.c: refresh timer (ms) */
++	Q20_SO_HALL,	/* board-q20-sensors.c: holster switch (ms) */
++	Q20_SO_USB,	/* board-q20-usbwatch.c: port watch (ms) */
++	Q20_SO_TSENS,	/* board-q20-batt.c: TSENS and thermal policy (ms) */
++	Q20_SO_BATT,	/* board-q20-batt.c: fuel gauge and charger (s) */
++	Q20_SO_NPOLLS
++};
++
++/* The interval of a poll: @ms (or @s) with the screen on, longer while blanked. */
++unsigned int q20_so_ms(enum q20_so_poll p, unsigned int ms);
++int q20_so_s(enum q20_so_poll p, int s);
++/* Keypad poll number @poll: read the key matrix / the PMIC key status bits now? */
++bool q20_so_matrix(unsigned long poll);
++bool q20_so_sides(unsigned long poll);
++/* The PMIC interrupt block rotation of the keypad poll. */
++bool q20_so_rotate(void);
++/* A refresh frame of the display timer. */
++bool q20_so_fb_frame(void);
++/* A key or side key event (normal polling for a while). */
++void q20_so_key(void);
++/* The panel backlight went to 0 (on = false) or away from 0. */
++void q20_so_screen(bool on);
++#else
++#define q20_so_ms(p, ms)	(ms)
++#define q20_so_s(p, s)		(s)
++#define q20_so_matrix(poll)	1
++#define q20_so_sides(poll)	(!((poll) & 1))
++#define q20_so_rotate()		1
++#define q20_so_fb_frame()	1
++#define q20_so_key()		((void)0)
++#define q20_so_screen(on)	((void)0)
++#endif
++
++#endif

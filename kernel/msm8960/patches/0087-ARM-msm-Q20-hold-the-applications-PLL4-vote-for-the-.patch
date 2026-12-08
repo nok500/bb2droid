@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: Q20: hold the applications' PLL4 vote for the
+ SLIMbus clock (pll4vote)
+
+PLL4 of the LPASS clock controller is the source of the SLIMbus core
+clock (NS source 2) and of the codec's master clock.  It is a vote clock:
+it runs while any processor votes for it, the applications processor
+through BB_PLL_ENA_SC0 bit 4.  clock-8960.c makes every clock whose source
+is PLL4 hold that vote while the clock is on.  q20_au_pll4_on() voted only
+when it found PLL4 stopped.
+
+With q20_audio=play the board asks the audio DSP for its version just
+before it switches the SLIMbus clock on.  The DSP, working, votes for PLL4
+itself, so the clock step found PLL4 running and cast no vote (both play
+runs on the phone: "PLL4 b4 0" after the clock step; the probe run, with
+no DSP query, voted).  When the DSP idles it drops its vote and PLL4
+stops, and with it the SLIMbus core clock, under a manager that knows
+nothing of it: the status bit of the SLIMbus clock only mirrors its
+enable.  That is what the phone showed: about 300 s after boot PLL4's
+status read 0 with the SLIMbus branch on; every message to the codec
+timed out with no interrupt and no change in any manager register; the
+one late reply to a timed-out read arrived while the DSP was busy with a
+stream start, and the writes failed again once it was idle.
+
+With the new q20_audio word pll4vote the vote is also cast when PLL4 is
+found running and the applications have not voted, and a line says what
+was found.  It is the same bit the probe step already writes, never
+cleared afterwards, as before.  Off unless the word is given, so the
+effect can be compared on the phone first.  Test configuration only.
+---
+ arch/arm/mach-msm/board-q20-audio.c | 46 +++++++++++++++++++++++++++++++++----
+ 1 file changed, 41 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-audio.c b/arch/arm/mach-msm/board-q20-audio.c
+index 5231bf6..2983364 100644
+--- a/arch/arm/mach-msm/board-q20-audio.c
++++ b/arch/arm/mach-msm/board-q20-audio.c
+@@ -59,12 +59,17 @@
+  *                      vote, the SLIMbus clock words) and of MGR_STATUS and
+  *                      FRM_STAT, looked at every 100 ms; all rate limited
+  *                      and read only (q20_au_clk_read(), slim-msm-ctrl.c).
++ *                      The word pll4vote makes step 2 cast the applications
++ *                      vote for PLL4 also when PLL4 already runs, on another
++ *                      processor's vote (q20_au_pll4_on()).
+  *
+  * What the kernel writes, all with q20_audio=probe only:
+  *   - LPASS clock controller 0x28000000: the SLIMbus core clock (NS 0xCC,
+  *     MD 0xD0) only when it was found off;
+  *   - global clock controller 0x009034C0 (BB_PLL_ENA_SC0) bit 4, the
+- *     applications vote for PLL4, only when PLL4 was found not running;
++ *     applications vote for PLL4, only when PLL4 was found not running, or,
++ *     with the word pll4vote, also when it was found running on another
++ *     processor's vote (see q20_au_pll4_on());
+  *   - the SLIMbus manager (the controller driver's register setup); then,
+  *     through q20_au_slim_write() alone, FRM_INT_EN = 0 and INTF_INT_EN = 0
+  *     and their clear registers (before the controller's probe and around
+@@ -284,6 +289,7 @@ static bool q20_au_noreset;
+ static bool q20_au_nowake;		/* probe/play: do not wake the framer */
+ static bool q20_au_rebootbus;		/* probe/play: component off before the probe */
+ static bool q20_au_slimlog;		/* probe/play: the controller logs every message */
++static bool q20_au_pll4vote;		/* probe/play: vote for PLL4 even when it runs */
+ 
+ static int __init q20_au_setup(char *p)
+ {
+@@ -307,7 +313,7 @@ static int __init q20_au_setup(char *p)
+ 		q20_au_mode = Q20_AU_PLAY;
+ #endif
+ 	else
+-		pr_warn("q20: audio: q20_audio=%s ignored: off, state, probe%s; words noreset, nowake, rebootbus, slimlog\n", p,
++		pr_warn("q20: audio: q20_audio=%s ignored: off, state, probe%s; words noreset, nowake, rebootbus, slimlog, pll4vote\n", p,
+ 			IS_ENABLED(CONFIG_Q20_AUDIO_PLAY) ? ", dsp or play" : "");
+ 	while ((w = strsep(&s, ",")) != NULL) {
+ 		if (!strcmp(w, "noreset"))
+@@ -318,6 +324,8 @@ static int __init q20_au_setup(char *p)
+ 			q20_au_rebootbus = true;
+ 		else if (!strcmp(w, "slimlog"))
+ 			q20_au_slimlog = true;
++		else if (!strcmp(w, "pll4vote"))
++			q20_au_pll4vote = true;
+ 		else
+ 			pr_warn("q20: audio: q20_audio word %s ignored\n", w);
+ 	}
+@@ -706,15 +714,36 @@ static unsigned long q20_au_pll4_lmn_khz(void)
+  * the applications processor (BB_PLL_ENA_SC0 bit 4) when its L, M and N give
+  * its plan.  The vote is never taken back once PLL4 runs (BB10 does not take
+  * its back for 10 s after a sound either).  Interrupts off (clk_enable).
++ *
++ * PLL4 found running may run on another processor's vote alone.  With
++ * q20_audio=play the audio DSP has just answered the version query when the
++ * SLIMbus clock is switched on, and it votes for PLL4 while it works; when
++ * it idles and drops that vote, PLL4 stops and with it the SLIMbus core
++ * clock, under a manager that knows nothing of it (seen on the phone: PLL4
++ * status 0 with the SLIMbus clock's branch on, and every message to the
++ * codec timed out until the DSP worked again).  With the word pll4vote the
++ * applications vote is cast in that case too, as clock-8960.c does for
++ * every clock whose source is PLL4 (pll4_clk, a vote clock).
+  */
++static const char *q20_au_pll4_note = "the applications vote was cast already";
++
+ static int q20_au_pll4_on(const char **how)
+ {
+ 	unsigned long lmn;
+ 	u32 ena;
+ 	int n;
+ 
+-	if (readl_relaxed(Q20_LCC_PLL4_STATUS) & Q20_PLL4_ACTIVE)
+-		return 0;
++	if (readl_relaxed(Q20_LCC_PLL4_STATUS) & Q20_PLL4_ACTIVE) {
++		ena = readl_relaxed(Q20_GCC_PLL_ENA_SC0);
++		if (!q20_au_pll4vote || (ena & Q20_PLL4_VOTE))
++			return 0;
++		writel_relaxed(ena | Q20_PLL4_VOTE, Q20_GCC_PLL_ENA_SC0);
++		mb();
++		q20_au_pll4_note = readl_relaxed(Q20_GCC_PLL_ENA_SC0) & Q20_PLL4_VOTE ?
++			"found running on another processor's vote: the applications vote added" :
++			"found running on another processor's vote: the applications vote did not stay set";
++		return 1;
++	}
+ 	lmn = q20_au_pll4_lmn_khz();
+ 	if (lmn < q20_au_pll4_khz() - 1000 || lmn > q20_au_pll4_khz() + 1000) {
+ 		*how = "PLL4 neither runs nor is set up for its plan: nothing written";
+@@ -726,8 +755,10 @@ static int q20_au_pll4_on(const char **how)
+ 		mb();
+ 	}
+ 	for (n = 0; n < 1000; n++) {
+-		if (readl_relaxed(Q20_LCC_PLL4_STATUS) & Q20_PLL4_ACTIVE)
++		if (readl_relaxed(Q20_LCC_PLL4_STATUS) & Q20_PLL4_ACTIVE) {
++			q20_au_pll4_note = "found stopped: started by the applications vote";
+ 			return 1;
++		}
+ 		udelay(1);
+ 	}
+ 	if (!(ena & Q20_PLL4_VOTE)) {
+@@ -751,6 +782,9 @@ static int q20_au_slim_clk_enable(struct clk *c)
+ 	if (q20_au_slim_clk_runs() && (ns & (Q20_SLIM_ROOT | Q20_SLIM_BRANCH)) ==
+ 	    (Q20_SLIM_ROOT | Q20_SLIM_BRANCH) && set_up) {
+ 		q20_au_clk_how = "found running at 24.576 MHz, not written";
++		/* Its branch bit says nothing of PLL4: with pll4vote, hold the vote here too. */
++		if (q20_au_pll4vote && q20_au_clk_writes)
++			q20_au_pll4_on(&q20_au_clk_how);
+ 		return 0;
+ 	}
+ 	if ((ns & (Q20_SLIM_ROOT | Q20_SLIM_BRANCH)) && !set_up) {
+@@ -1407,6 +1441,8 @@ static int __init q20_au_init(void)
+ 	/* Switched on before the controller is registered: its probe requests the interrupt first. */
+ 	rc = clk_prepare_enable(&q20_au_slim_clk);
+ 	pr_info("q20: audio: SLIMbus core clock: %s (%d)\n", q20_au_clk_how, rc);
++	if (q20_au_pll4vote)
++		pr_info("q20: audio: PLL4 (pll4vote): %s\n", q20_au_pll4_note);
+ 	if (rc)
+ 		return 0;
+ 	q20_au_log_clocks("after the clock step");

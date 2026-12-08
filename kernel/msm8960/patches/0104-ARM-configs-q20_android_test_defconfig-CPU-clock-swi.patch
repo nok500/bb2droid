@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: configs: q20_android_test_defconfig: CPU clock switch,
+ screen-off polls
+
+CONFIG_Q20_CPUFREQ_MUX (q20_cpufreq=on) and CONFIG_Q20_SCREENOFF
+(q20_screenoff=on).  Without the switches nothing is read, written or
+changed.  q20_android_defconfig is not changed.
+---
+ arch/arm/configs/q20_android_test_defconfig | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm/configs/q20_android_test_defconfig b/arch/arm/configs/q20_android_test_defconfig
+index 73ddc52..dc938cc 100644
+--- a/arch/arm/configs/q20_android_test_defconfig
++++ b/arch/arm/configs/q20_android_test_defconfig
+@@ -450,3 +450,5 @@ CONFIG_SND_SOC_Q20_CLASSIC=y
+ CONFIG_Q20_IDLE=y
+ CONFIG_Q20_TORCH=y
+ CONFIG_Q20_CAMERA_PROBE=y
++CONFIG_Q20_CPUFREQ_MUX=y
++CONFIG_Q20_SCREENOFF=y

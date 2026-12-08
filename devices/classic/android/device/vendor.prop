@@ -52,7 +52,9 @@ wifi.interface=wlan0
 # the build (build/make/tools/post_process_props.py). In a build without Bluetooth nothing reads the
 # property (its reader is the Bluetooth stack).
 
-# --- Audio (a stub until the CAF HAL works) ------------------------------------------------------
+# --- Audio (Q20_AUDIO_HAL in device.mk) -----------------------------------------------------------
+# Neither HAL offers compress offload (the CAF HAL is built without it and the policy has no offload
+# output), so the framework is told not to try.
 audio.offload.disable=1
 
 # --- Media ---------------------------------------------------------------------------------------

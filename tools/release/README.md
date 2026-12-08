@@ -40,11 +40,16 @@ preserved-memory addresses of `settings.example`; the images' flavour property, 
 a build record given names the images with the hashes they have, the platform certificate they carry and the
 flavour's fixed switches; images with the Bluetooth HAL (`ro.vendor.q20.bluetooth=1`, or the HAL service in the
 record's file lists) come with `q20_bt=on` on the command line, since without it the kernel registers no
-Bluetooth UART and the stack would restart at every switch-on.
+Bluetooth UART and the stack would restart at every switch-on; images with the CAF audio HAL
+(`audio.primary.msm8960.so` in the vendor image's bytes or the record's file lists) come with `q20_audio=play` and a
+`q20_audio_amp=` pin, since without the first the kernel registers no sound card and the audio policy has no primary
+output, and without the second the speaker amplifier never switches on. A `standard` build record must say
+`Q20_AUDIO_HAL=stub` when it names the switch (a fixed switch: the release kernel has no sound card).
 
 Recorded in `release-info.txt` without refusing: files that must not be published (BlackBerry Wi-Fi and Bluetooth
 firmware and the GPU microcode `a225p5_pm4.fw` in a `dev` build made with `Q20_FIRMWARE_IN_IMAGE=true`, Google apps), apps signed with a key kept in their
-own source folder instead of the key folder, the build type and tags, whether the images have the Bluetooth HAL, whether
+own source folder instead of the key folder, the build type and tags, whether the images have the Bluetooth HAL or
+the CAF audio HAL and the audio words of the command line, whether
 they hold the hardware test app (every image of either flavour should; a release carries no separate copy of it).
 
 A release made with `development.json`, with a debug ramdisk, with images that hold BlackBerry firmware, the GPU

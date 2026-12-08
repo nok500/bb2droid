@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright The bb2droid Authors
+#
+# BlackBerry Classic (Q20): policy for the torch-only camera HAL. BoardConfig.mk adds it only with Q20_CAMERA_HAL=torch.
+# The phone runs permissive for now. This file lists, ahead of time, the rules an enforcing policy will need (not yet
+# confirmed against avc denials on the phone).
+
+# The torch's brightness node gets a type of its own, so that the camera HAL is the one domain that may switch the
+# torch. With the AOSP type sysfs_leds the lights HAL (hal_light, which may write sysfs_leds) could switch it too.
+type q20_sysfs_torch, sysfs_type, fs_type;
+
+# --- Camera HAL (android.hardware.camera.provider@2.4-service with camera.q20, hal_camera_default) -------------
+# The domain, its executable label, binder and hwservice rules come from system/sepolicy (vendor/hal_camera_default.te,
+# public/hal_camera.te); the qcom legacy policy adds sysfs:file read and vndbinder. Missing: the node and the way to it.
+#   /sys/class/leds (sysfs_leds) and its link "torch" (sysfs_leds), then /sys/devices/platform/q20-torch/leds/torch
+#   (sysfs: every domain may search sysfs directories and read sysfs links, public/domain.te).
+allow hal_camera_default sysfs_leds:dir search;
+allow hal_camera_default sysfs_leds:lnk_file read;
+allow hal_camera_default q20_sysfs_torch:file rw_file_perms;
+
+# --- init (vendor_init): the chown/chmod of init.q20.camera.rc -------------------------------------------------
+# Already allowed: q20_sysfs_torch is an fs_type and a sysfs_type, so vendor_init may setattr it
+# (public/vendor_init.te, "chown/chmod on pseudo files") and ueventd may relabel it (public/ueventd.te).
+# The way to it (/sys/class/leds, sysfs_leds) is the same as for the chown of any LED node in a vendor init script;
+# if the audit log shows a denial there: allow vendor_init sysfs_leds:dir search; allow vendor_init sysfs_leds:lnk_file read;

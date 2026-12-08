@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ASoC: wcd9310: Q20: no wait for a port report that cannot
+ come
+
+At the end of every stream the codec driver waits up to 1 s
+(SLIM_CLOSE_TIMEOUT) for the codec's SLIMbus port-disconnect report,
+which clears the port mask in its interrupt handler.  The BlackBerry
+Classic gives the codec no interrupt, so the wait always ran out
+("tabla_codec_enable_chmask: Slim close tx/rx wait timeout" on the
+phone).  The caller then disconnects the ports itself
+("Disconnect RX port ret = 0"), and the mask was left set.
+
+With CONFIG_SND_SOC_Q20_CLASSIC and no codec interrupt, the mask is
+cleared as the report would clear it, and the same error is returned at
+once.  The caller then disconnects the ports as before, without the 1 s
+delay at every stream close.
+---
+ sound/soc/codecs/wcd9310.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/sound/soc/codecs/wcd9310.c b/sound/soc/codecs/wcd9310.c
+index b2b5ce6..97eab17 100644
+--- a/sound/soc/codecs/wcd9310.c
++++ b/sound/soc/codecs/wcd9310.c
+@@ -5011,6 +5011,20 @@ static int tabla_codec_enable_chmask(struct tabla_priv *tabla_p,
+ 		ret = 0;
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
++#ifdef CONFIG_SND_SOC_Q20_CLASSIC
++		/*
++		 * BlackBerry Classic: without the codec interrupt (see
++		 * tabla_codec_probe) the port-disconnect report that clears
++		 * ch_mask (tabla_slimbus_irq) never comes, and the wait below
++		 * always ran out after SLIM_CLOSE_TIMEOUT.  Do at once what the
++		 * caller does then (disconnect the ports itself), and forget
++		 * the mask as the report would.
++		 */
++		if (!((struct wcd9xxx *)tabla_p->codec->control_data)->irq_base) {
++			tabla_p->dai[index].ch_mask = 0;
++			return -EINVAL;
++		}
++#endif
+ 		ret = wait_event_timeout(tabla_p->dai[index].dai_wait,
+ 					(tabla_p->dai[index].ch_mask == 0),
+ 				msecs_to_jiffies(SLIM_CLOSE_TIMEOUT));

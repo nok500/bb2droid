@@ -81,6 +81,12 @@ What is checked. Any failure refuses the whole release (exit status 3) and leave
       service in the build record's file lists) come with q20_bt=on as the last q20_bt= word of
       the command line in the bundle: without it the kernel registers no Bluetooth UART, and the
       stack restarts at every switch-on until the framework gives up
+    - images with the CAF audio HAL (audio.primary.msm8960.so named in the vendor image's bytes, or listed in
+      the build record) come with q20_audio=play (or play,<options>) as the last q20_audio= word and a
+      q20_audio_amp=<tlmm|pm>:<pin>[,low] word: without the first the kernel registers no sound card, the
+      HAL does not open and the audio policy has no primary output; without the second nothing switches the
+      speaker amplifier on (make-atags.py already refuses those words for a kernel without
+      CONFIG_Q20_AUDIO_PLAY)
     - with a build record: it is for this flavour; it names system.img, vendor.img and the input
       ramdisk with the SHA-256 they have; its platform certificate is the images'; the switches
       the flavour fixes have those values; files the flavour forbids are not in its file lists
@@ -112,7 +118,7 @@ What is checked. Any failure refuses the whole release (exit status 3) and leave
   Q20_FIRMWARE_IN_IMAGE=true, Google apps; not_for_publication
   in flavours.json), apps signed with keys of their own source folder rather than the key folder,
   the build type, the licence of the GPU microcode inside the kernel (a dev kernel that holds
-  a225p5_pm4.fw gets a NOTE: do not publish), whether the images have the Bluetooth HAL, whether
+  a225p5_pm4.fw gets a NOTE: do not publish), whether the images have the Bluetooth HAL or the CAF audio HAL, whether
   they hold the hardware test app (its module name Q20HwTest in the image bytes; every image of
   either flavour carries it, and a release has no separate file of it).
 """
@@ -172,6 +178,12 @@ PROPERTY_VALUE = rb'=([A-Za-z0-9._-]{1,64})\n'
 BLUETOOTH_PROPERTY = 'ro.vendor.q20.bluetooth'
 BLUETOOTH_HAL_FILES = ('/vendor/bin/hw/android.hardware.bluetooth@1.0-service',)
 READ_PROPERTIES = ('ro.build.type', 'ro.build.tags', BLUETOOTH_PROPERTY)
+# The CAF audio HAL (Q20_AUDIO_HAL=caf in the device tree, the dev flavour's default), as the build record lists it and
+# as its name stands in the vendor image (directory entry, soname). Either means: the command line needs the kernel's
+# sound card (q20_audio=play) and the speaker amplifier's pin (q20_audio_amp=).
+AUDIO_HAL_FILE = '/vendor/lib/hw/audio.primary.msm8960.so'
+AUDIO_HAL_NAME = b'audio.primary.msm8960.so'
+AUDIO_AMP = re.compile(r'(tlmm|pm):[0-9]+(,low)?\Z')
 BLOCK = 1 << 24
 OVERLAP = 1 << 15
 
@@ -420,6 +432,28 @@ def check_bluetooth(command_line, has_hal):
     return value
 
 
+def check_audio(command_line, has_hal):
+    """Images with the CAF audio HAL need the kernel's sound card and the speaker amplifier: the last q20_audio= word
+    is play or play,<options>, and the last q20_audio_amp= word names the amplifier's pin (tlmm:<n> or pm:<n>, then
+    optionally ,low); the kernel takes the last word of each. Returns the two values ('off' and 'none' when there is
+    no such word)."""
+    words = command_line.split()
+    audio = [word.split('=', 1)[1] for word in words if word.startswith('q20_audio=')]
+    amp = [word.split('=', 1)[1] for word in words if word.startswith('q20_audio_amp=')]
+    audio_value, amp_value = (audio[-1] if audio else 'off'), (amp[-1] if amp else 'none')
+    if has_hal and audio_value.split(',')[0] != 'play':
+        raise Refused('the vendor image has the CAF audio HAL (audio.primary.msm8960), but the command line in the bundle '
+                      'has %s instead of q20_audio=play: the kernel would register no sound card, the HAL would not open '
+                      'and the audio policy would have no primary output. Use a boot configuration with the speaker '
+                      'words (development.json) and a test-configuration kernel, or images built with Q20_AUDIO_HAL=stub'
+                      % ('q20_audio=' + audio_value if audio else 'no q20_audio='))
+    if has_hal and not AUDIO_AMP.match(amp_value):
+        raise Refused('the vendor image has the CAF audio HAL (audio.primary.msm8960), but the command line in the bundle '
+                      'has %s instead of q20_audio_amp=<tlmm|pm>:<pin>: nothing would switch the speaker amplifier on '
+                      'and the speaker would stay silent' % ('q20_audio_amp=' + amp_value if amp else 'no q20_audio_amp='))
+    return audio_value, amp_value
+
+
 def check_bundle(data, kernel, ramdisk, pmem, park, rules, root):
     """Read the finished bundle back, the way the loader will, and apply the rules to what is in it."""
     pack = load_module(os.path.join(root, 'bb10', 'loader', 'pack-bundle.py'), 'pack_bundle')
@@ -475,11 +509,12 @@ def certificate_sha256(path):
 def place_image(source, target, packed, properties=READ_PROPERTIES):
     """Put an image into the folder and look through its bytes once.
 
-    Returns the asset fields and what was seen: ext4 or not, the hardware test app's module name,
-    the platform signer(s) of the SELinux policy file, the values of the properties named."""
+    Returns the asset fields and what was seen: ext4 or not, the hardware test app's module name, the CAF
+    audio HAL's file name, the platform signer(s) of the SELinux policy file, the values of the properties named."""
     if not os.path.isfile(source):
         raise Refused('the image is missing: %s' % source)
-    seen = {'ext4': False, 'hwtest': False, 'signers': set(), 'properties': dict((key, set()) for key in properties)}
+    seen = {'ext4': False, 'hwtest': False, 'audio_hal': False, 'signers': set(),
+            'properties': dict((key, set()) for key in properties)}
     patterns = [(key, re.compile(b'\n' + re.escape(key.encode()) + PROPERTY_VALUE)) for key in properties]
     digest, size, tail = hashlib.sha256(), 0, b''
     packer = lzma.LZMACompressor(format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64, preset=6) if packed else None
@@ -497,6 +532,7 @@ def place_image(source, target, packed, properties=READ_PROPERTIES):
             size += len(block)
             window = tail + block
             seen['hwtest'] = seen['hwtest'] or HWTEST_MODULE in window
+            seen['audio_hal'] = seen['audio_hal'] or AUDIO_HAL_NAME in window
             seen['signers'].update(sha256_bytes(bytes.fromhex(found.group(1).decode()))
                                    for found in SIGNER.finditer(window) if len(found.group(1)) % 2 == 0)
             for key, pattern in patterns:
@@ -761,6 +797,9 @@ def assemble(options, root=ROOT):
         bluetooth_hal = '1' in found[BLUETOOTH_PROPERTY] or \
             any(listed(record_files(record), path) for path in BLUETOOTH_HAL_FILES if record)
         bluetooth_switch = check_bluetooth(bundle['command_line'], bluetooth_hal)
+        audio_hal = images['vendor.img']['audio_hal'] or \
+            bool(record and listed(record_files(record), AUDIO_HAL_FILE))
+        audio_switch, audio_amp = check_audio(bundle['command_line'], audio_hal)
 
         description = {'schema': 1, 'release': version, 'device': 'classic',
                        'platform_cert_sha256': {flavour: certificate}, 'assets': assets}
@@ -814,6 +853,9 @@ def assemble(options, root=ROOT):
             'hwtest_app_in_images=%d' % bool(hwtest),
             'bluetooth_hal=%d' % bluetooth_hal,
             'command_line_q20_bt=%s' % bluetooth_switch,
+            'audio_hal_caf=%d' % audio_hal,
+            'command_line_q20_audio=%s' % audio_switch,
+            'command_line_q20_audio_amp=%s' % audio_amp,
         ]
         if checked_record:
             lines += [

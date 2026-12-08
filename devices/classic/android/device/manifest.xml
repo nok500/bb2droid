@@ -17,8 +17,8 @@
   That those modules bring a fragment is concluded from the flo and klte manifests, which lack these entries while
   using the services; the assemble_vintf output of a build confirms it.
 
-  Additional per-HAL fragments: manifest_bluetooth.xml, manifest_lights.xml, manifest_vibrator.xml, manifest_sensors.xml
-  (switches in BoardConfig.mk); for graphics, manifest_graphics_sw.xml (BoardConfig.mk).
+  Additional per-HAL fragments: manifest_bluetooth.xml, manifest_lights.xml, manifest_vibrator.xml, manifest_sensors.xml,
+  manifest_camera.xml (switches in BoardConfig.mk); for graphics, manifest_graphics_sw.xml (BoardConfig.mk).
 -->
 <manifest version="1.0" type="device" target-level="legacy">
     <!-- configstore: build/make/target/product/base_vendor.mk always includes the service but installs no fragment.

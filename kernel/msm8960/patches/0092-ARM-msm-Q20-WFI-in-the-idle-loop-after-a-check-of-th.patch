@@ -1,0 +1,917 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ARM: msm: Q20: WFI in the idle loop after a check of the SPMs
+ BB10 left
+
+Both Krait cores spin in the idle loop (CONFIG_Q20_NO_WFI) at the
+1512 MHz BB10 left, about 93 % of the time on an idle phone.  A WFI
+would stop the core clock until the next interrupt.  On MSM8960 it
+also starts the sequence the core's SPM (in its SAW2 block) is
+programmed for, if that SPM is enabled, and the L2's SPM can start its
+own while the cores wait.  Nothing in Linux programs the SPMs on this
+board, so what a WFI does depends on what BB10 left in them.
+
+CONFIG_Q20_IDLE (board-q20-idle.c) reads those registers before it
+lets the idle loop execute WFI:
+
+  q20_idle=survey  logs SPM_CTL, the other SAW2 registers and the
+                   sequence memory of CPU0, CPU1 and the L2, and the
+                   TLMM registers of GPIO 104 and of the direct-connect
+                   slots, early in the boot (before CPU1 is released
+                   and before the GPIO chip is set up); still spins
+  q20_idle=wfi     the same, then WFI if the SPM of each possible core
+                   is disabled or starts at the clock-gating sequence
+                   03 0F and the L2 SPM is disabled
+
+WFI then goes through the stock cpuidle path of pm-8x60.c (WFI mode,
+msm_arch_idle).  Nothing is written to a SAW2, the TLMM or the PMIC.
+Only the hlt counter changes, and only from 1 to 0 and back, so "hlt"
+on the command line and the debugfs file nohlt are left alone.
+
+Retention and both power collapse modes are refused today only because
+the board has no RPM sleep levels.  They are now also marked
+unsupported in the sleep mode table at every boot, before pm-8x60.c
+creates its sysfs files, so that no write there can choose them.
+
+/proc/q20_idle (root) shows WFI entries and time per CPU (cpuidle
+state 0), the AP watchdog's pet count and the registers as found at
+boot and now.  Writing "wfi" or "spin" switches at run time, and
+"gpio [n]" samples a GPIO every 20 ms for 10 s, so that the PMIC
+interrupt line can be watched while the power key is pressed.  While
+WFI is on, every other CPU gets an IPI every 10 s; a CPU that misses a
+round is logged and WFI goes off again.
+
+Only the test configuration can select the option.
+---
+ arch/arm/mach-msm/Kconfig          |  26 +-
+ arch/arm/mach-msm/Makefile         |   1 +
+ arch/arm/mach-msm/board-q20-idle.c | 803 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 829 insertions(+), 1 deletion(-)
+ create mode 100644 arch/arm/mach-msm/board-q20-idle.c
+
+diff --git a/arch/arm/mach-msm/Kconfig b/arch/arm/mach-msm/Kconfig
+index b01209d..08b27fe 100644
+--- a/arch/arm/mach-msm/Kconfig
++++ b/arch/arm/mach-msm/Kconfig
+@@ -988,7 +988,8 @@ config Q20_NO_WFI
+ 	  Equivalent to booting with "nohlt": the idle loop spins.  A WFI
+ 	  starts whatever sequence the SPM of CPU0 is programmed for, and on
+ 	  this board that is what BB10 left.  "hlt" on the command line turns
+-	  WFI back on.
++	  WFI back on.  Q20_IDLE (test configuration) looks at the SPMs first
++	  and turns WFI on only when they allow it: q20_idle=wfi.
+ 
+ config Q20_WDT_DEFAULT_DEADMAN
+ 	bool "Q20: do not touch the AP watchdog unless q20_wdt=takeover"
+@@ -1466,6 +1467,29 @@ config Q20_AUDIO_PLAY
+ 	  Without one of these switch values nothing of this is touched.
+ 	  See arch/arm/mach-msm/board-q20-audio.c.
+ 
++config Q20_IDLE
++	bool "Q20: WFI in the idle loop after a check of the SPMs (test aid)"
++	depends on INITRAMFS_SOURCE="/src/q20-initramfs-test/initramfs.list"
++	depends on MACH_BB_CLASSIC && ARCH_MSM8960 && Q20_NO_WFI
++	depends on CPU_IDLE && MSM_PM8X60
++	help
++	  Builds board-q20-idle.c.  q20_idle=survey on the command line
++	  reads the SAW2 registers of both cores and the L2 (with their
++	  sequence memory) and the TLMM registers of GPIO 104 early in the
++	  boot and logs them.  q20_idle=wfi then lets the idle loop execute
++	  WFI, through the stock cpuidle path of pm-8x60.c, when the SPM of
++	  each core is disabled or starts at the clock-gating sequence and
++	  the L2 SPM is disabled; otherwise the loop keeps spinning.
++	  /proc/q20_idle (root) shows WFI entries per CPU, samples GPIO 104
++	  and switches WFI on and off at run time.
++
++	  Nothing is written to a SAW2, the TLMM or the PMIC: only the hlt
++	  counter of the idle loop changes.  At every boot retention and
++	  both power collapse modes are marked unsupported in the sleep
++	  mode table of pm-data.c.  Without the switch nothing else
++	  happens.  For bringing up idle only: visible only with the test
++	  initramfs built in.  See arch/arm/mach-msm/board-q20-idle.c.
++
+ endif
+ 
+ config MSM_STACKED_MEMORY
+diff --git a/arch/arm/mach-msm/Makefile b/arch/arm/mach-msm/Makefile
+index afd78b5..7c4f7e0 100644
+--- a/arch/arm/mach-msm/Makefile
++++ b/arch/arm/mach-msm/Makefile
+@@ -357,6 +357,7 @@ obj-$(CONFIG_Q20_VIB) += board-q20-vib.o
+ obj-$(CONFIG_Q20_SENSORS) += board-q20-sensors.o board-q20-sensor-chips.o
+ obj-$(CONFIG_Q20_BT) += board-q20-bt.o
+ obj-$(CONFIG_Q20_AUDIO_PROBE) += board-q20-audio.o
++obj-$(CONFIG_Q20_IDLE) += board-q20-idle.o
+ 
+ CFLAGS_msm_vibrator.o += -Idrivers/staging/android
+ CFLAGS_board-9615.o += -Idrivers/usb/gadget
+diff --git a/arch/arm/mach-msm/board-q20-idle.c b/arch/arm/mach-msm/board-q20-idle.c
+new file mode 100644
+index 0000000..6c43294
+--- /dev/null
++++ b/arch/arm/mach-msm/board-q20-idle.c
+@@ -0,0 +1,803 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright The bb2droid Authors */
++/*
++ * BlackBerry Classic (Q20): WFI in the idle loop after a check of the power
++ * controllers BB10 left (CONFIG_Q20_IDLE, test configuration).
++ *
++ * CONFIG_Q20_NO_WFI keeps the idle loop spinning, so both Krait cores run
++ * at the clock BB10 left (1512 MHz) even when they have nothing to do.  WFI
++ * would stop the core clock until the next interrupt.  On this SoC,
++ * however, a WFI also starts the sequence the core's SPM (in its SAW2
++ * block) is programmed for, if that SPM is enabled, and the L2's SPM may
++ * start its own sequence while the cores wait.  Nothing in Linux programs
++ * the SPMs on this board.  They are as BB10 left them, and a power-collapse
++ * sequence there would switch the core off and restart it at BB10's warm
++ * boot address.
++ *
++ * So the SAW2 registers are read first.  The idle loop may execute WFI only
++ * when, for each SPM that could act on it:
++ *   - the SPM of CPU0, and of CPU1 when CPU1 is a possible CPU (q20_smp=),
++ *     is disabled or starts at the reference clock-gating sequence 03 0F
++ *     (spm_wfi_cmd_sequence of board-8960.c);
++ *   - the SPM of the L2 is disabled (no L2 low-power mode is accepted).
++ * This file writes nothing to a SAW2, to the TLMM or to the PMIC.  The only
++ * thing it changes is the hlt counter of the idle loop (enable_hlt() and
++ * disable_hlt()), and it marks the sleep modes deeper than WFI unsupported
++ * in the table of pm-data.c (below).
++ *
++ * The WFI itself is the stock path: cpu_idle() -> the cpuidle driver of
++ * cpuidle.c -> msm_pm_idle_enter(MSM_PM_SLEEP_MODE_WAIT_FOR_INTERRUPT) ->
++ * msm_arch_idle() in idle-v7.S.  On this Krait revision (MIDR 0x511F04xx)
++ * that masks IRQ and FIQ, clears bit 17 of the CP15 CPMR, executes wfi and
++ * puts the CPMR and the CPSR back.  No SPM, RPM, clock or TrustZone call is
++ * on that path.  Retention and both kinds of power collapse are refused there
++ * today because the board has no RPM sleep levels.  This file also marks them
++ * unsupported for every CPU, at every boot and before pm-8x60.c creates its
++ * sysfs files, so that no write to /sys/module/pm_8x60/modes can choose
++ * them either.
++ *
++ * Kernel command line:
++ *   q20_idle=spin    (default) nothing is read; the idle loop spins
++ *   q20_idle=survey  early in the boot (before CPU1 is released and before
++ *                    the GPIO chip is set up) read and log the SAW2
++ *                    registers of CPU0, CPU1 and the L2 with their sequence
++ *                    memory, and the TLMM registers of GPIO 104 (the PMIC
++ *                    interrupt line of the reference design) and of the ten
++ *                    direct-connect slots.  The idle loop keeps spinning
++ *   q20_idle=wfi     the same, then at late_initcall WFI if the check passes
++ *   hlt              (stock) WFI from the start, without this check
++ *
++ * /proc/q20_idle (root only; only with q20_idle=survey or wfi):
++ *   read          the state, the hlt counter, WFI entries and time per CPU
++ *                 (cpuidle state 0), IPI answers, the AP watchdog's pet count
++ *                 (breadcrumb page), the SAW2 and GPIO values found at boot
++ *                 and as they are now
++ *   echo wfi      run the check again and switch WFI on if it passes
++ *   echo spin     back to the spinning idle loop
++ *   echo gpio [n] sample GPIO n (default 104) every 20 ms for 10 s and log
++ *                 each change of its input level or interrupt status bit
++ *
++ * While WFI is on, a timer sends every other online CPU an IPI every 10 s and
++ * logs a line every 60 s (WFI entries per CPU, AP watchdog pets).  If a CPU
++ * has not answered the previous IPI by the next round, this is logged and WFI
++ * is switched off again.  The CPUs then spin from their next interrupt on.
++ */
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/cpuidle.h>
++#include <linux/cpumask.h>
++#include <linux/ctype.h>
++#include <linux/jiffies.h>
++#include <linux/math64.h>
++#include <linux/mutex.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/smp.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/timer.h>
++#include <linux/uaccess.h>
++
++#include <asm/cputype.h>
++#include <asm/mach-types.h>
++#include <asm/system_misc.h>
++
++#include <mach/irqs.h>
++#include <mach/msm_iomap.h>
++#include <mach/q20_breadcrumb.h>
++
++#include "pm.h"
++
++/* SAW2 version 1 registers (spm-v2.c msm_spm_reg_offsets_v1), 0x04-0x2C. */
++#define Q20_SAW2_FIRST		0x04
++#define Q20_SAW2_NREGS		11
++#define Q20_SAW2_SPM_CTL	0x20
++#define Q20_SAW2_SEQ		0x80	/* sequence memory: 32 words */
++#define Q20_SAW2_SEQ_WORDS	32
++#define Q20_SAW2_SEQ_BYTES	(4 * Q20_SAW2_SEQ_WORDS)
++#define Q20_SPM_EN		BIT(0)
++#define Q20_SPM_START(ctl)	(((ctl) >> 4) & 0x7F)	/* msm_spm_drv_set_start_addr() */
++#define Q20_SEQ_END		0x0F
++
++/* TLMM (gpio-msm-v2.c). */
++#define Q20_GPIO_CFG(n)		(MSM_TLMM_BASE + 0x1000 + 0x10 * (n))
++#define Q20_GPIO_IN_OUT(n)	(MSM_TLMM_BASE + 0x1004 + 0x10 * (n))
++#define Q20_GPIO_INTR_CFG(n)	(MSM_TLMM_BASE + 0x1008 + 0x10 * (n))
++#define Q20_GPIO_INTR_STATUS(n)	(MSM_TLMM_BASE + 0x100C + 0x10 * (n))
++#define Q20_GPIO_INTR_CFG_SU(n)	(MSM_TLMM_BASE + 0x0400 + 0x04 * (n))
++#define Q20_DIR_CONN_SU(i)	(MSM_TLMM_BASE + 0x0700 + 0x04 * (i))
++#define Q20_DIR_CONN_SLOTS	10	/* TLMM_MSM_DIR_CONN_IRQ_0..9 */
++#define Q20_PMIC_GPIO		104	/* board-8960-pmic.c PM8921_INTR_GPIO */
++
++#define Q20_IDLE_CHECK_S	10	/* IPI round */
++#define Q20_IDLE_LOG_ROUNDS	6	/* a log line every 60 s */
++#define Q20_GPIO_SAMPLE_MS	20
++#define Q20_GPIO_SAMPLE_S	10
++
++enum { Q20_SPM_CPU0, Q20_SPM_CPU1, Q20_SPM_L2, Q20_SPM_N };
++
++static const struct {
++	const char *name;
++	u32 phys;
++} q20_saw[Q20_SPM_N] = {
++	[Q20_SPM_CPU0] = { "cpu0", 0x02089000 },
++	[Q20_SPM_CPU1] = { "cpu1", 0x02099000 },
++	[Q20_SPM_L2] = { "l2", 0x02012000 },
++};
++
++static const char * const q20_saw_reg_names[Q20_SAW2_NREGS] = {
++	"id", "cfg", "sts0", "sts1", "vctl", "avs_ctl", "avs_hyst",
++	"spm_ctl", "pmic_dly", "pmic_data0", "pmic_data1",
++};
++
++/* The clock-gating sequence of the reference board (board-8960.c). */
++static const u8 q20_seq_clock_gating[] = { 0x03, Q20_SEQ_END };
++
++struct q20_saw_regs {
++	u32 reg[Q20_SAW2_NREGS];	/* 0x04 + 4 * i */
++	u32 seq[Q20_SAW2_SEQ_WORDS];
++};
++
++struct q20_gpio_regs {
++	u32 cfg, in_out, intr_cfg, intr_status, intr_cfg_su;
++};
++
++enum { Q20_IDLE_SPIN, Q20_IDLE_SURVEY, Q20_IDLE_WFI };
++
++static int q20_idle_mode = Q20_IDLE_SPIN;
++static DEFINE_MUTEX(q20_idle_lock);
++static bool q20_idle_on;		/* this file lowered the hlt counter */
++static const char *q20_idle_why = "not checked";
++static unsigned int q20_idle_switches;
++
++static bool q20_idle_have_boot;
++static struct q20_saw_regs q20_idle_boot_saw[Q20_SPM_N];
++static struct q20_gpio_regs q20_idle_boot_gpio;
++static u32 q20_idle_boot_dc[Q20_DIR_CONN_SLOTS];
++static u32 q20_idle_boot_midr, q20_idle_boot_cpmr;
++static int q20_idle_boot_hlt;
++
++static struct timer_list q20_idle_timer;
++static unsigned int q20_idle_rounds;
++static struct call_single_data q20_idle_csd[NR_CPUS];
++static unsigned long q20_idle_ipi_sent[NR_CPUS], q20_idle_ipi_seen[NR_CPUS];
++static unsigned long q20_idle_ipi_missed[NR_CPUS];
++static bool q20_idle_ipi_wait[NR_CPUS];
++
++static struct timer_list q20_idle_gpio_timer;
++static DEFINE_SPINLOCK(q20_idle_gpio_lock);
++static unsigned int q20_idle_gpio_n = Q20_PMIC_GPIO;
++static unsigned int q20_idle_gpio_left, q20_idle_gpio_samples;
++static unsigned int q20_idle_gpio_high, q20_idle_gpio_changes;
++static u32 q20_idle_gpio_last;
++static unsigned long q20_idle_gpio_t0;
++
++static int __init q20_idle_setup(char *p)
++{
++	if (!p)
++		return -EINVAL;
++	if (!strcmp(p, "spin"))
++		q20_idle_mode = Q20_IDLE_SPIN;
++	else if (!strcmp(p, "survey"))
++		q20_idle_mode = Q20_IDLE_SURVEY;
++	else if (!strcmp(p, "wfi"))
++		q20_idle_mode = Q20_IDLE_WFI;
++	else
++		return -EINVAL;
++	return 0;
++}
++early_param("q20_idle", q20_idle_setup);
++
++/* ------------------------------------------------------------------ */
++/* Reading (no register is written anywhere in this file)               */
++/* ------------------------------------------------------------------ */
++/*
++ * The static mappings of io.c (msm8960_io_desc).  noinline: a build check
++ * finds the three addresses in this function and nowhere else of this file.
++ */
++static noinline void __iomem *q20_idle_saw_base(int i)
++{
++	switch (i) {
++	case Q20_SPM_CPU0:
++		return MSM_SAW0_BASE;
++	case Q20_SPM_CPU1:
++		return MSM_SAW1_BASE;
++	}
++	return MSM_SAW_L2_BASE;
++}
++
++/* Loads only. */
++static void q20_idle_read_saw(int i, struct q20_saw_regs *s)
++{
++	void __iomem *b = q20_idle_saw_base(i);
++	int k;
++
++	for (k = 0; k < Q20_SAW2_NREGS; k++)
++		s->reg[k] = __raw_readl(b + Q20_SAW2_FIRST + 4 * k);
++	for (k = 0; k < Q20_SAW2_SEQ_WORDS; k++)
++		s->seq[k] = __raw_readl(b + Q20_SAW2_SEQ + 4 * k);
++}
++
++static void q20_idle_read_gpio(unsigned int n, struct q20_gpio_regs *g)
++{
++	g->cfg = __raw_readl(Q20_GPIO_CFG(n));
++	g->in_out = __raw_readl(Q20_GPIO_IN_OUT(n));
++	g->intr_cfg = __raw_readl(Q20_GPIO_INTR_CFG(n));
++	g->intr_status = __raw_readl(Q20_GPIO_INTR_STATUS(n));
++	g->intr_cfg_su = __raw_readl(Q20_GPIO_INTR_CFG_SU(n));
++}
++
++static void q20_idle_read_dc(u32 *dc)
++{
++	int i;
++
++	for (i = 0; i < Q20_DIR_CONN_SLOTS; i++)
++		dc[i] = __raw_readl(Q20_DIR_CONN_SU(i));
++}
++
++static u32 q20_idle_spm_ctl(const struct q20_saw_regs *s)
++{
++	return s->reg[(Q20_SAW2_SPM_CTL - Q20_SAW2_FIRST) / 4];
++}
++
++static unsigned int q20_idle_seq_byte(const struct q20_saw_regs *s, unsigned int a)
++{
++	return (s->seq[a / 4] >> (8 * (a % 4))) & 0xFF;
++}
++
++/* The sequence the SPM would run: from its start address to the end command. */
++static int q20_idle_seq_at_start(const struct q20_saw_regs *s, char *buf, size_t len)
++{
++	unsigned int a = Q20_SPM_START(q20_idle_spm_ctl(s)), n = 0, v;
++	int w = 0;
++
++	buf[0] = 0;
++	while (a + n < Q20_SAW2_SEQ_BYTES && n < 16) {
++		v = q20_idle_seq_byte(s, a + n++);
++		w += scnprintf(buf + w, len - w, "%s%02x", w ? " " : "", v);
++		if (v == Q20_SEQ_END)
++			break;
++	}
++	return w;
++}
++
++enum { Q20_SPM_IS_OFF, Q20_SPM_IS_CLOCK_GATING, Q20_SPM_IS_OTHER };
++
++static int q20_idle_spm_kind(const struct q20_saw_regs *s)
++{
++	u32 ctl = q20_idle_spm_ctl(s);
++	unsigned int a = Q20_SPM_START(ctl), k;
++
++	if (!(ctl & Q20_SPM_EN))
++		return Q20_SPM_IS_OFF;
++	for (k = 0; k < ARRAY_SIZE(q20_seq_clock_gating); k++)
++		if (a + k >= Q20_SAW2_SEQ_BYTES ||
++		    q20_idle_seq_byte(s, a + k) != q20_seq_clock_gating[k])
++			return Q20_SPM_IS_OTHER;
++	return Q20_SPM_IS_CLOCK_GATING;
++}
++
++static const char *q20_idle_kind_name(int kind)
++{
++	switch (kind) {
++	case Q20_SPM_IS_OFF:
++		return "off";
++	case Q20_SPM_IS_CLOCK_GATING:
++		return "on, clock gating (03 0f)";
++	}
++	return "on, NOT the clock-gating sequence";
++}
++
++/* The decision.  NULL: WFI may run; otherwise the reason it may not. */
++static const char *q20_idle_judge(const struct q20_saw_regs *s)
++{
++	int k;
++
++	k = q20_idle_spm_kind(&s[Q20_SPM_CPU0]);
++	if (k == Q20_SPM_IS_OTHER)
++		return "the SPM of CPU0 is enabled and does not start at the clock-gating sequence";
++	if (cpu_possible(1)) {
++		k = q20_idle_spm_kind(&s[Q20_SPM_CPU1]);
++		if (k == Q20_SPM_IS_OTHER)
++			return "the SPM of CPU1 is enabled and does not start at the clock-gating sequence";
++	}
++	if (q20_idle_spm_kind(&s[Q20_SPM_L2]) != Q20_SPM_IS_OFF)
++		return "the SPM of the L2 is enabled";
++	return NULL;
++}
++
++/* ------------------------------------------------------------------ */
++/* Log lines                                                            */
++/* ------------------------------------------------------------------ */
++static void q20_idle_log_saw(const char *when, int i, const struct q20_saw_regs *s)
++{
++	char seq[Q20_SAW2_SEQ_WORDS * 9 + 1], start[16 * 3 + 1];
++	u32 ctl = q20_idle_spm_ctl(s);
++	int k, w = 0;
++
++	for (k = 0; k < Q20_SAW2_SEQ_WORDS; k++)
++		w += scnprintf(seq + w, sizeof(seq) - w, "%s%08x", k ? " " : "", s->seq[k]);
++	q20_idle_seq_at_start(s, start, sizeof(start));
++	pr_info("q20: idle: %s saw2 %s 0x%08x: id 0x%08x cfg 0x%08x sts0 0x%08x sts1 0x%08x vctl 0x%08x avs_ctl 0x%08x avs_hyst 0x%08x spm_ctl 0x%08x pmic_dly 0x%08x pmic_data 0x%08x 0x%08x\n",
++		when, q20_saw[i].name, q20_saw[i].phys, s->reg[0], s->reg[1], s->reg[2],
++		s->reg[3], s->reg[4], s->reg[5], s->reg[6], s->reg[7], s->reg[8],
++		s->reg[9], s->reg[10]);
++	pr_info("q20: idle: %s saw2 %s spm %s, start %u: %s\n", when, q20_saw[i].name,
++		q20_idle_kind_name(q20_idle_spm_kind(s)), Q20_SPM_START(ctl), start);
++	pr_info("q20: idle: %s saw2 %s seq: %s\n", when, q20_saw[i].name, seq);
++}
++
++static void q20_idle_log_gpio(const char *when, unsigned int n, const struct q20_gpio_regs *g)
++{
++	pr_info("q20: idle: %s gpio %u: cfg 0x%08x in_out 0x%08x (in %u) intr_cfg 0x%08x (enable %u, raw status %u) intr_status 0x%08x intr_cfg_su 0x%08x (target %u)\n",
++		when, n, g->cfg, g->in_out, g->in_out & 1, g->intr_cfg, g->intr_cfg & 1,
++		(g->intr_cfg >> 3) & 1, g->intr_status, g->intr_cfg_su, g->intr_cfg_su & 7);
++}
++
++static void q20_idle_log_dc(const char *when, const u32 *dc)
++{
++	char buf[Q20_DIR_CONN_SLOTS * 32];
++	int i, w = 0;
++
++	for (i = 0; i < Q20_DIR_CONN_SLOTS; i++)
++		w += scnprintf(buf + w, sizeof(buf) - w, "%s%d:0x%03x(gpio %u, target %u%s)",
++			       i ? " " : "", i, dc[i], (dc[i] >> 3) & 0xFF, dc[i] & 7,
++			       dc[i] & BIT(11) ? ", high" : "");
++	pr_info("q20: idle: %s direct-connect slots: %s\n", when, buf);
++}
++
++/* ------------------------------------------------------------------ */
++/* Counters                                                             */
++/* ------------------------------------------------------------------ */
++static void q20_idle_entries(unsigned int cpu, unsigned long long *n, unsigned long long *us)
++{
++	struct cpuidle_device *dev = per_cpu(cpuidle_devices, cpu);
++
++	*n = *us = 0;
++	if (dev && dev->state_count) {
++		*n = dev->states_usage[0].usage;	/* "C0", WFI (cpuidle.c) */
++		*us = dev->states_usage[0].time;
++	}
++}
++
++/* Pets of the AP watchdog, as board-q20.c counts them in the breadcrumb page. */
++static u32 q20_idle_ap_pets(void)
++{
++#ifdef CONFIG_Q20_BREADCRUMB
++	unsigned long phys = q20_bc_phys_addr;
++
++	if (phys)
++		return ((volatile u32 *)Q20_BC_VIRT_OF(phys))[Q20_BC_AUX_WDT_PETS];
++#endif
++	return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* Switching                                                            */
++/* ------------------------------------------------------------------ */
++static void q20_idle_ipi_fn(void *unused)
++{
++	unsigned int cpu = smp_processor_id();
++
++	q20_idle_ipi_seen[cpu]++;
++	smp_wmb();
++	ACCESS_ONCE(q20_idle_ipi_wait[cpu]) = false;
++}
++
++/*
++ * The hlt counter is changed only here, under q20_idle_hlt_lock: from the
++ * proc file (with q20_idle_lock held as well) and from the timer.  It is
++ * lowered only from 1, so that "hlt" on the command line (counter 0) or a
++ * write to the debugfs file nohlt is never undone or pushed below 0.
++ */
++static DEFINE_SPINLOCK(q20_idle_hlt_lock);
++
++static void q20_idle_wfi_off(const char *who)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&q20_idle_hlt_lock, flags);
++	if (q20_idle_on) {
++		q20_idle_on = false;
++		disable_hlt();
++		q20_idle_switches++;
++		pr_info("q20: idle: WFI off (%s); hlt counter %d\n", who, get_hlt());
++	}
++	spin_unlock_irqrestore(&q20_idle_hlt_lock, flags);
++}
++
++static void q20_idle_wfi_on(const char *who)
++{
++	unsigned long flags;
++	unsigned int cpu;
++
++	spin_lock_irqsave(&q20_idle_hlt_lock, flags);
++	if (q20_idle_on)
++		goto out;
++	if (get_hlt() != 1) {
++		pr_warn("q20: idle: hlt counter %d, not 1: left alone (%s)\n", get_hlt(), who);
++		goto out;
++	}
++	for_each_possible_cpu(cpu)
++		q20_idle_ipi_wait[cpu] = false;
++	q20_idle_rounds = 0;
++	q20_idle_on = true;
++	enable_hlt();
++	q20_idle_switches++;
++	pr_info("q20: idle: WFI on (%s); hlt counter %d (WFI runs while it is 0)\n",
++		who, get_hlt());
++	mod_timer(&q20_idle_timer, jiffies + Q20_IDLE_CHECK_S * HZ);
++out:
++	spin_unlock_irqrestore(&q20_idle_hlt_lock, flags);
++}
++
++static void q20_idle_log_line(void)
++{
++	char buf[160];
++	unsigned long long n, us;
++	unsigned int cpu;
++	int w = 0;
++
++	for_each_online_cpu(cpu) {
++		q20_idle_entries(cpu, &n, &us);
++		w += scnprintf(buf + w, sizeof(buf) - w, "%scpu%u %llu wfi %llu ms ipi %lu/%lu",
++			       w ? ", " : "", cpu, n, div_u64(us, 1000), q20_idle_ipi_seen[cpu],
++			       q20_idle_ipi_sent[cpu]);
++	}
++	pr_info("q20: idle: %s; ap watchdog pets %u\n", buf, q20_idle_ap_pets());
++}
++
++/*
++ * Every Q20_IDLE_CHECK_S while WFI is on, in softirq context.  A CPU whose
++ * IPI of the previous round has not run (its handler has not cleared the
++ * flag, or the request is still queued: CSD_FLAG_LOCK, bit 0 of flags) has
++ * missed a round.
++ */
++static void q20_idle_timer_fn(unsigned long unused)
++{
++	unsigned int cpu, me = smp_processor_id();
++	bool stop = false;
++
++	if (!ACCESS_ONCE(q20_idle_on))
++		return;
++	for_each_online_cpu(cpu) {
++		if (cpu == me)
++			continue;
++		if (ACCESS_ONCE(q20_idle_ipi_wait[cpu]) || (q20_idle_csd[cpu].flags & 1)) {
++			q20_idle_ipi_missed[cpu]++;
++			pr_crit("q20: idle: CPU%u did not answer an IPI within %u s\n",
++				cpu, Q20_IDLE_CHECK_S);
++			stop = true;
++			continue;
++		}
++		q20_idle_ipi_wait[cpu] = true;
++		q20_idle_ipi_sent[cpu]++;
++		q20_idle_csd[cpu].func = q20_idle_ipi_fn;
++		q20_idle_csd[cpu].info = NULL;
++		__smp_call_function_single(cpu, &q20_idle_csd[cpu], 0);
++	}
++	if (++q20_idle_rounds % Q20_IDLE_LOG_ROUNDS == 0)
++		q20_idle_log_line();
++	if (stop) {
++		q20_idle_wfi_off("a CPU did not answer");
++		q20_idle_why = "switched off: a CPU did not answer an IPI";
++		q20_idle_log_line();
++		return;
++	}
++	mod_timer(&q20_idle_timer, jiffies + Q20_IDLE_CHECK_S * HZ);
++}
++
++static int q20_idle_set(bool on, const char *who)
++{
++	struct q20_saw_regs *now;
++	const char *why;
++	int i, rc = 0;
++
++	now = kmalloc(sizeof(*now) * Q20_SPM_N, GFP_KERNEL);
++	if (!now)
++		return -ENOMEM;
++	mutex_lock(&q20_idle_lock);
++	if (!on) {
++		q20_idle_wfi_off(who);
++		q20_idle_why = "switched off";
++		goto out;
++	}
++	for (i = 0; i < Q20_SPM_N; i++)
++		q20_idle_read_saw(i, &now[i]);
++	why = q20_idle_judge(now);
++	if (why) {
++		q20_idle_why = why;
++		for (i = 0; i < Q20_SPM_N; i++)
++			q20_idle_log_saw("refused:", i, &now[i]);
++		pr_warn("q20: idle: WFI refused (%s): %s; the idle loop keeps spinning\n",
++			who, why);
++		rc = -EPERM;
++		goto out;
++	}
++	q20_idle_why = "check passed";
++	pr_info("q20: idle: check passed (%s): cpu0 spm %s, cpu1 spm %s, l2 spm %s\n", who,
++		q20_idle_kind_name(q20_idle_spm_kind(&now[Q20_SPM_CPU0])),
++		cpu_possible(1) ? q20_idle_kind_name(q20_idle_spm_kind(&now[Q20_SPM_CPU1])) :
++		"not used (CPU1 is not a possible CPU)",
++		q20_idle_kind_name(q20_idle_spm_kind(&now[Q20_SPM_L2])));
++	q20_idle_wfi_on(who);
++out:
++	mutex_unlock(&q20_idle_lock);
++	kfree(now);
++	return rc;
++}
++
++/* ------------------------------------------------------------------ */
++/* GPIO sampler                                                         */
++/* ------------------------------------------------------------------ */
++static u32 q20_idle_gpio_now(unsigned int n)
++{
++	return (__raw_readl(Q20_GPIO_IN_OUT(n)) & 1) |
++	       ((__raw_readl(Q20_GPIO_INTR_STATUS(n)) & 1) << 1);
++}
++
++static void q20_idle_gpio_fn(unsigned long unused)
++{
++	unsigned int n, ms;
++	u32 v;
++
++	spin_lock(&q20_idle_gpio_lock);
++	n = q20_idle_gpio_n;
++	v = q20_idle_gpio_now(n);
++	ms = jiffies_to_msecs(jiffies - q20_idle_gpio_t0);
++	q20_idle_gpio_samples++;
++	if (v & 1)
++		q20_idle_gpio_high++;
++	if (v != q20_idle_gpio_last) {
++		q20_idle_gpio_changes++;
++		pr_info("q20: idle: gpio %u at %u ms: in %u intr_status %u\n",
++			n, ms, v & 1, (v >> 1) & 1);
++		q20_idle_gpio_last = v;
++	}
++	if (q20_idle_gpio_left && --q20_idle_gpio_left)
++		mod_timer(&q20_idle_gpio_timer,
++			  jiffies + msecs_to_jiffies(Q20_GPIO_SAMPLE_MS));
++	else
++		pr_info("q20: idle: gpio %u sampled %u times in %u ms: input high %u times, %u changes, last in %u intr_status %u\n",
++			n, q20_idle_gpio_samples, ms, q20_idle_gpio_high,
++			q20_idle_gpio_changes, v & 1, (v >> 1) & 1);
++	spin_unlock(&q20_idle_gpio_lock);
++}
++
++static int q20_idle_gpio_start(unsigned int n)
++{
++	unsigned long flags;
++
++	if (n >= NR_MSM_GPIOS)
++		return -EINVAL;
++	spin_lock_irqsave(&q20_idle_gpio_lock, flags);
++	if (q20_idle_gpio_left) {
++		spin_unlock_irqrestore(&q20_idle_gpio_lock, flags);
++		return -EBUSY;
++	}
++	q20_idle_gpio_n = n;
++	q20_idle_gpio_left = Q20_GPIO_SAMPLE_S * 1000 / Q20_GPIO_SAMPLE_MS;
++	q20_idle_gpio_samples = q20_idle_gpio_high = q20_idle_gpio_changes = 0;
++	q20_idle_gpio_last = q20_idle_gpio_now(n);
++	q20_idle_gpio_t0 = jiffies;
++	pr_info("q20: idle: gpio %u: sampling every %u ms for %u s; now in %u intr_status %u\n",
++		n, Q20_GPIO_SAMPLE_MS, Q20_GPIO_SAMPLE_S, q20_idle_gpio_last & 1,
++		(q20_idle_gpio_last >> 1) & 1);
++	mod_timer(&q20_idle_gpio_timer, jiffies + msecs_to_jiffies(Q20_GPIO_SAMPLE_MS));
++	spin_unlock_irqrestore(&q20_idle_gpio_lock, flags);
++	return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* /proc/q20_idle                                                       */
++/* ------------------------------------------------------------------ */
++static void q20_idle_show_saw(struct seq_file *m, const char *when, int i,
++			      const struct q20_saw_regs *s)
++{
++	char start[16 * 3 + 1];
++	int k;
++
++	q20_idle_seq_at_start(s, start, sizeof(start));
++	seq_printf(m, "%s saw2 %s 0x%08x:", when, q20_saw[i].name, q20_saw[i].phys);
++	for (k = 0; k < Q20_SAW2_NREGS; k++)
++		seq_printf(m, " %s 0x%08x", q20_saw_reg_names[k], s->reg[k]);
++	seq_printf(m, "\n%s saw2 %s spm %s, start %u: %s\n%s saw2 %s seq:", when,
++		   q20_saw[i].name, q20_idle_kind_name(q20_idle_spm_kind(s)),
++		   Q20_SPM_START(q20_idle_spm_ctl(s)), start, when, q20_saw[i].name);
++	for (k = 0; k < Q20_SAW2_SEQ_WORDS; k++)
++		seq_printf(m, " %08x", s->seq[k]);
++	seq_putc(m, '\n');
++}
++
++static void q20_idle_show_gpio(struct seq_file *m, const char *when, unsigned int n,
++			       const struct q20_gpio_regs *g)
++{
++	seq_printf(m, "%s gpio %u: cfg 0x%08x in_out 0x%08x in %u intr_cfg 0x%08x intr_status 0x%08x intr_cfg_su 0x%08x\n",
++		   when, n, g->cfg, g->in_out, g->in_out & 1, g->intr_cfg,
++		   g->intr_status, g->intr_cfg_su);
++}
++
++static int q20_idle_proc_show(struct seq_file *m, void *v)
++{
++	static const char * const modes[] = { "spin", "survey", "wfi" };
++	struct q20_saw_regs *now;
++	struct q20_gpio_regs g;
++	unsigned long long n, us;
++	u32 dc[Q20_DIR_CONN_SLOTS];
++	unsigned int cpu;
++	int i;
++
++	now = kmalloc(sizeof(*now) * Q20_SPM_N, GFP_KERNEL);
++	if (!now)
++		return -ENOMEM;
++	mutex_lock(&q20_idle_lock);
++	seq_printf(m, "q20_idle=%s switched_on %s hlt_counter %d (WFI runs while it is 0) switches %u\n",
++		   modes[q20_idle_mode], q20_idle_on ? "yes" : "no", get_hlt(),
++		   q20_idle_switches);
++	seq_printf(m, "check: %s\n", q20_idle_why);
++	seq_printf(m, "uptime_ms %u ap_watchdog_pets %u\n",
++		   jiffies_to_msecs(jiffies - INITIAL_JIFFIES), q20_idle_ap_pets());
++	for_each_possible_cpu(cpu) {
++		q20_idle_entries(cpu, &n, &us);
++		seq_printf(m, "cpu%u online %d wfi_entries %llu wfi_ms %llu ipi_sent %lu ipi_answered %lu ipi_missed %lu\n",
++			   cpu, cpu_online(cpu), n, div_u64(us, 1000), q20_idle_ipi_sent[cpu],
++			   q20_idle_ipi_seen[cpu], q20_idle_ipi_missed[cpu]);
++	}
++	if (q20_idle_have_boot) {
++		seq_printf(m, "boot: midr 0x%08x cpmr 0x%08x (bit 17 %u) hlt_counter %d\n",
++			   q20_idle_boot_midr, q20_idle_boot_cpmr,
++			   (q20_idle_boot_cpmr >> 17) & 1, q20_idle_boot_hlt);
++		for (i = 0; i < Q20_SPM_N; i++)
++			q20_idle_show_saw(m, "boot", i, &q20_idle_boot_saw[i]);
++		q20_idle_show_gpio(m, "boot", Q20_PMIC_GPIO, &q20_idle_boot_gpio);
++		seq_puts(m, "boot direct-connect:");
++		for (i = 0; i < Q20_DIR_CONN_SLOTS; i++)
++			seq_printf(m, " %d:0x%03x", i, q20_idle_boot_dc[i]);
++		seq_putc(m, '\n');
++	}
++	for (i = 0; i < Q20_SPM_N; i++) {
++		q20_idle_read_saw(i, &now[i]);
++		q20_idle_show_saw(m, "now", i, &now[i]);
++	}
++	seq_printf(m, "now judge: %s\n", q20_idle_judge(now) ?: "WFI may run");
++	q20_idle_read_gpio(Q20_PMIC_GPIO, &g);
++	q20_idle_show_gpio(m, "now", Q20_PMIC_GPIO, &g);
++	q20_idle_read_dc(dc);
++	seq_puts(m, "now direct-connect:");
++	for (i = 0; i < Q20_DIR_CONN_SLOTS; i++)
++		seq_printf(m, " %d:0x%03x", i, dc[i]);
++	seq_printf(m, "\ngpio sampler: gpio %u %s samples %u high %u changes %u\n",
++		   q20_idle_gpio_n, q20_idle_gpio_left ? "running" : "idle",
++		   q20_idle_gpio_samples, q20_idle_gpio_high, q20_idle_gpio_changes);
++	mutex_unlock(&q20_idle_lock);
++	kfree(now);
++	return 0;
++}
++
++static int q20_idle_proc_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, q20_idle_proc_show, NULL);
++}
++
++static ssize_t q20_idle_proc_write(struct file *file, const char __user *buf,
++				   size_t count, loff_t *ppos)
++{
++	char cmd[24];
++	unsigned long n = Q20_PMIC_GPIO;
++	int rc;
++
++	if (!count || count >= sizeof(cmd))
++		return -EINVAL;
++	if (copy_from_user(cmd, buf, count))
++		return -EFAULT;
++	cmd[count] = 0;
++	strim(cmd);
++	if (!strcmp(cmd, "wfi"))
++		rc = q20_idle_set(true, "/proc/q20_idle");
++	else if (!strcmp(cmd, "spin"))
++		rc = q20_idle_set(false, "/proc/q20_idle");
++	else if (!strncmp(cmd, "gpio", 4) && (!cmd[4] || isspace(cmd[4]))) {
++		if (cmd[4] && kstrtoul(strim(cmd + 4), 10, &n))
++			return -EINVAL;
++		rc = q20_idle_gpio_start(n);
++	} else
++		return -EINVAL;
++	return rc ? rc : count;
++}
++
++static const struct file_operations q20_idle_proc_fops = {
++	.open = q20_idle_proc_open,
++	.read = seq_read,
++	.write = q20_idle_proc_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++/* ------------------------------------------------------------------ */
++/* Init                                                                 */
++/* ------------------------------------------------------------------ */
++/*
++ * Retention and both power collapse modes: not supported, for any CPU of
++ * the table in pm-data.c (it covers four).  Every boot, before msm_pm_init()
++ * (late_initcall) creates the sysfs files of the supported modes.
++ */
++static void __init q20_idle_no_deep_modes(void)
++{
++	static const int deep[] = {
++		MSM_PM_SLEEP_MODE_POWER_COLLAPSE,
++		MSM_PM_SLEEP_MODE_POWER_COLLAPSE_STANDALONE,
++		MSM_PM_SLEEP_MODE_RETENTION,
++	};
++	struct msm_pm_platform_data *p;
++	unsigned int cpu, k;
++
++	for (cpu = 0; cpu < 4; cpu++)
++		for (k = 0; k < ARRAY_SIZE(deep); k++) {
++			p = &msm_pm_sleep_modes[MSM_PM_MODE(cpu, deep[k])];
++			p->idle_supported = p->suspend_supported = 0;
++			p->idle_enabled = p->suspend_enabled = 0;
++		}
++}
++
++static u32 __init q20_idle_read_cpmr(void)
++{
++	u32 v;
++
++	asm volatile("mrc p15, 7, %0, c15, c0, 5" : "=r" (v));
++	return v;
++}
++
++/* Before smp_init() and before any initcall that sets up the GPIO chip. */
++static int __init q20_idle_early(void)
++{
++	int i;
++
++	if (!machine_is_bb_classic())
++		return 0;
++	q20_idle_no_deep_modes();
++	if (q20_idle_mode == Q20_IDLE_SPIN)
++		return 0;
++	q20_idle_boot_midr = read_cpuid_id();
++	q20_idle_boot_cpmr = q20_idle_read_cpmr();
++	q20_idle_boot_hlt = get_hlt();
++	for (i = 0; i < Q20_SPM_N; i++)
++		q20_idle_read_saw(i, &q20_idle_boot_saw[i]);
++	q20_idle_read_gpio(Q20_PMIC_GPIO, &q20_idle_boot_gpio);
++	q20_idle_read_dc(q20_idle_boot_dc);
++	q20_idle_have_boot = true;
++
++	pr_info("q20: idle: survey as BB10 left it (read only): midr 0x%08x cpmr 0x%08x hlt counter %d\n",
++		q20_idle_boot_midr, q20_idle_boot_cpmr, q20_idle_boot_hlt);
++	for (i = 0; i < Q20_SPM_N; i++)
++		q20_idle_log_saw("boot", i, &q20_idle_boot_saw[i]);
++	q20_idle_log_gpio("boot", Q20_PMIC_GPIO, &q20_idle_boot_gpio);
++	q20_idle_log_dc("boot", q20_idle_boot_dc);
++	return 0;
++}
++early_initcall(q20_idle_early);
++
++static int __init q20_idle_late(void)
++{
++	if (!machine_is_bb_classic())
++		return 0;
++	pr_info("q20: idle: retention and power collapse marked unsupported (pm-8x60.c); q20_idle=%s\n",
++		q20_idle_mode == Q20_IDLE_WFI ? "wfi" :
++		q20_idle_mode == Q20_IDLE_SURVEY ? "survey" : "spin");
++	if (q20_idle_mode == Q20_IDLE_SPIN)
++		return 0;
++	setup_timer(&q20_idle_timer, q20_idle_timer_fn, 0);
++	setup_timer(&q20_idle_gpio_timer, q20_idle_gpio_fn, 0);
++	if (!proc_create("q20_idle", 0600, NULL, &q20_idle_proc_fops))
++		pr_err("q20: idle: /proc/q20_idle not created\n");
++	if (get_hlt() <= 0)
++		pr_warn("q20: idle: hlt counter %d: WFI already runs without this check (hlt on the command line?)\n",
++			get_hlt());
++	if (q20_idle_mode == Q20_IDLE_WFI)
++		q20_idle_set(true, "q20_idle=wfi");
++	else
++		q20_idle_why = "q20_idle=survey: not switched on";
++	return 0;
++}
++late_initcall_sync(q20_idle_late);

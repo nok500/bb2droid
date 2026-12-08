@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright The bb2droid Authors
+#
+# BlackBerry Classic (Q20): labels for the torch-only camera HAL. BoardConfig.mk adds this directory to
+# BOARD_VENDOR_SEPOLICY_DIRS only with Q20_CAMERA_HAL=torch. The policy of a build without it does not change.
+#
+# Already labelled by other policy (not repeated):
+#   /vendor/bin/hw/android.hardware.camera.provider@2.4-service  hal_camera_default_exec  system/sepolicy vendor/file_contexts
+#   /sys/class/leds and its links                 sysfs_leds               system/sepolicy private/genfs_contexts
+
+# Torch brightness (kernel q20_torch=on). The real path is that of the LED class device below the platform device
+# q20-torch (platform_device_register_simple("q20-torch", -1) and led_classdev_register in board-q20-torch.c);
+# /sys/class/leds/torch is a link to it. ueventd runs restorecon on the device path at coldboot and on its uevents
+# (system/core/init devices.cpp). Only brightness: limit_s stays sysfs, root's alone. Not yet confirmed with
+# ls -lZ on the phone.
+/sys/devices/platform/q20-torch/leds/torch/brightness   u:object_r:q20_sysfs_torch:s0

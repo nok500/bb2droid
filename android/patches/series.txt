@@ -103,3 +103,13 @@ required | build/soong | patch | (own) | build_soong-q20-shard-own-header-jar-fi
 # has none, and a build without Google apps has none either) the launcher's original path
 # opens nothing. To undo: git -C packages/apps/Trebuchet reset --hard q20-base
 recommended | packages/apps/Trebuchet | patch | (own) | packages_apps_Trebuchet-q20-type-to-search.patch | Launcher: search apps when typing on the home screen
+
+# Audio. The CAF audio HAL (audio.primary.msm8960, hardware/qcom-caf/msm8960/audio) has no
+# switch for its own voice-call code: it starts a voice call when the framework sets the call
+# mode, writes the voice mixer controls (commands for the voice processor of the audio DSP)
+# and loads libcsd-client when ro.baseband is "mdm". The phone has no telephony, and nothing
+# may talk to the modem. The patch adds AUDIO_FEATURE_DISABLED_VOICE_CALL, which BoardConfig.mk
+# sets: voice_start_call() refuses, the CSD client is never loaded and the voice controls are
+# never written. Without the switch the HAL is unchanged. No upstream commit; written for
+# this project. To undo: git -C hardware/qcom-caf/msm8960/audio reset --hard q20-base
+required | hardware/qcom-caf/msm8960/audio | patch | (own) | hardware_qcom-caf_msm8960_audio-q20-voice-call-switch.patch | hal: msm8960: build switch that leaves voice calls out

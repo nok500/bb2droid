@@ -1,0 +1,357 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: meowingwhitey <34893750+meowingwhitey@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:00:00 +0000
+Subject: [PATCH] slimbus: msm: Q20: serve the DSP's satellite at the address
+ it kept (adoptsat)
+
+The audio DSP BB10 leaves running is a SLIMbus satellite that keeps the
+logical address BB10's manager gave it (0x85 on the phone) and the
+state it reached with that manager.  It does not report present to this
+manager, not even when the bus is booted anew (q20_audio word rebootbus:
+only the codec's two devices reported).  At a stream start it sends its
+requests anyway: on the phone CONNECT_SRC (port 0 of logical address 0x82
+to channel 0x8a) and, 500 ms later with no answer, RECONFIG_NOW.  This
+driver keeps satellite objects only for satellites that reported present,
+so both were dropped as "unknown sat:133", the DSP never got its
+GENERIC_ACK and failed the AFE port start.
+
+With the q20_audio word adoptsat (play only) the interrupt handler passes
+a user-type message from an address that has no satellite object to the
+receive thread instead of dropping it.  There, the first such message
+from an address that is neither the manager's nor one this manager
+assigned, and that carries a satellite message code, makes that address
+the satellite: an object as the present-report path makes it (added to
+the bus, channel table allocated), with the capability exchange counted
+as done, since the satellite is still in the state BB10's manager
+left it in.  The message then goes to slim_sat_rxprocess() like any
+satellite message, which serves it and sends GENERIC_ACK.  With the word
+satcap as well, MASTER_CAPABILITY is sent to the adopted address first,
+for a satellite that turns out to want the exchange again.  One satellite
+at most; other unknown addresses are still dropped, with a rate-limited
+line that says why.  A failed adoption is logged and not retried.
+
+Nothing else changes: the codec, the present-report path and a satellite
+that does report present are handled as before.  Test configuration only
+(CONFIG_Q20_AUDIO_PROBE); without the word the driver behaves as before.
+---
+ arch/arm/mach-msm/board-q20-audio.c        |  28 ++++-
+ arch/arm/mach-msm/include/mach/q20_audio.h |  13 +++
+ drivers/slimbus/slim-msm-ctrl.c            | 169 +++++++++++++++++++++++++++++
+ 3 files changed, 208 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/mach-msm/board-q20-audio.c b/arch/arm/mach-msm/board-q20-audio.c
+index 2983364..a3e3705 100644
+--- a/arch/arm/mach-msm/board-q20-audio.c
++++ b/arch/arm/mach-msm/board-q20-audio.c
+@@ -62,6 +62,13 @@
+  *                      The word pll4vote makes step 2 cast the applications
+  *                      vote for PLL4 also when PLL4 already runs, on another
+  *                      processor's vote (q20_au_pll4_on()).
++ *                      The word adoptsat (play only) makes the controller
++ *                      serve the DSP's satellite at the logical address it
++ *                      talks from, learnt from its first request, although
++ *                      it never reports present (it keeps the address and
++ *                      state BB10's manager left it in); with satcap as well
++ *                      it is sent MASTER_CAPABILITY when adopted
++ *                      (msm_slim_q20_adopt() in slim-msm-ctrl.c).
+  *
+  * What the kernel writes, all with q20_audio=probe only:
+  *   - LPASS clock controller 0x28000000: the SLIMbus core clock (NS 0xCC,
+@@ -290,6 +297,8 @@ static bool q20_au_nowake;		/* probe/play: do not wake the framer */
+ static bool q20_au_rebootbus;		/* probe/play: component off before the probe */
+ static bool q20_au_slimlog;		/* probe/play: the controller logs every message */
+ static bool q20_au_pll4vote;		/* probe/play: vote for PLL4 even when it runs */
++static bool q20_au_adoptsat;		/* play: serve the satellite at its own address */
++static bool q20_au_satcap;		/* play: with adoptsat, MASTER_CAPABILITY first */
+ 
+ static int __init q20_au_setup(char *p)
+ {
+@@ -313,7 +322,7 @@ static int __init q20_au_setup(char *p)
+ 		q20_au_mode = Q20_AU_PLAY;
+ #endif
+ 	else
+-		pr_warn("q20: audio: q20_audio=%s ignored: off, state, probe%s; words noreset, nowake, rebootbus, slimlog, pll4vote\n", p,
++		pr_warn("q20: audio: q20_audio=%s ignored: off, state, probe%s; words noreset, nowake, rebootbus, slimlog, pll4vote, adoptsat, satcap\n", p,
+ 			IS_ENABLED(CONFIG_Q20_AUDIO_PLAY) ? ", dsp or play" : "");
+ 	while ((w = strsep(&s, ",")) != NULL) {
+ 		if (!strcmp(w, "noreset"))
+@@ -326,6 +335,10 @@ static int __init q20_au_setup(char *p)
+ 			q20_au_slimlog = true;
+ 		else if (!strcmp(w, "pll4vote"))
+ 			q20_au_pll4vote = true;
++		else if (!strcmp(w, "adoptsat"))
++			q20_au_adoptsat = true;
++		else if (!strcmp(w, "satcap"))
++			q20_au_satcap = true;
+ 		else
+ 			pr_warn("q20: audio: q20_audio word %s ignored\n", w);
+ 	}
+@@ -1469,8 +1482,19 @@ static int __init q20_au_init(void)
+ 		msm_slim_q20_clk_state = q20_au_clk_read;
+ 		msm_slim_q20_log = true;
+ 	}
+-	pr_info("q20: audio: registering the SLIMbus controller (manager set-up follows)%s%s\n",
++	if (q20_au_adoptsat && !msm_slim_q20_answer_sat)
++		pr_warn("q20: audio: adoptsat%s ignored: only q20_audio=play answers the DSP's satellite\n",
++			q20_au_satcap ? ",satcap" : "");
++	else if (q20_au_adoptsat) {
++		msm_slim_q20_sat_cap = q20_au_satcap;
++		msm_slim_q20_adopt_sat = true;
++	} else if (q20_au_satcap)
++		pr_warn("q20: audio: satcap ignored without adoptsat\n");
++	pr_info("q20: audio: registering the SLIMbus controller (manager set-up follows)%s%s%s\n",
+ 		msm_slim_q20_answer_sat ? "; the DSP's satellite protocol is answered" : "",
++		msm_slim_q20_adopt_sat ? (msm_slim_q20_sat_cap ?
++			", a satellite that never reports present is adopted at its address and sent MASTER_CAPABILITY (adoptsat, satcap)" :
++			", a satellite that never reports present is adopted at its address (adoptsat)") : "",
+ 		msm_slim_q20_log ? "; every message is logged (slimlog)" : "");
+ 	rc = platform_device_register(&q20_au_slim_device);
+ 	if (rc || !q20_au_slim_device.dev.driver) {
+diff --git a/arch/arm/mach-msm/include/mach/q20_audio.h b/arch/arm/mach-msm/include/mach/q20_audio.h
+index c8f9137..728652e 100644
+--- a/arch/arm/mach-msm/include/mach/q20_audio.h
++++ b/arch/arm/mach-msm/include/mach/q20_audio.h
+@@ -51,6 +51,19 @@ extern bool msm_slim_q20_log;
+ extern void (*msm_slim_q20_clk_state)(struct q20_au_clk_state *s);
+ 
+ /*
++ * q20_audio word adoptsat (play only, with msm_slim_q20_answer_sat): set by
++ * board-q20-audio.c before it registers the SLIMbus controller.  The audio
++ * DSP's satellite keeps the logical address BB10's manager gave it and does
++ * not report present to this manager; the first satellite request from a
++ * logical address this manager did not assign makes that address the
++ * satellite, which is then served (one satellite at most).  With the word
++ * satcap as well (msm_slim_q20_sat_cap), MASTER_CAPABILITY is sent to it
++ * first; without it the exchange BB10's manager made is counted as done.
++ */
++extern bool msm_slim_q20_adopt_sat;
++extern bool msm_slim_q20_sat_cap;
++
++/*
+  * apr_tal_q20.c (CONFIG_Q20_AUDIO_PLAY): adopt the shared-memory channel
+  * "apr_audio_svc" that BB10 left open to the audio DSP, and log its state.
+  */
+diff --git a/drivers/slimbus/slim-msm-ctrl.c b/drivers/slimbus/slim-msm-ctrl.c
+index 22e4f13..9ce0a03 100644
+--- a/drivers/slimbus/slim-msm-ctrl.c
++++ b/drivers/slimbus/slim-msm-ctrl.c
+@@ -120,6 +120,10 @@
+  * (the message last written left late); and, looked at every 100 ms, each
+  * change of the clock state, MGR_STATUS and FRM_STAT.  Everything is rate
+  * limited.  Reads only: nothing of this writes a register.
++ *
++ * With the word adoptsat (msm_slim_q20_adopt_sat, play only) a satellite
++ * that never reports present is adopted at the logical address it talks
++ * from: see msm_slim_q20_adopt().
+  */
+ #ifdef CONFIG_Q20_AUDIO_PROBE
+ #include <linux/kernel_stat.h>
+@@ -132,6 +136,8 @@ bool msm_slim_q20_answer_sat;
+ bool msm_slim_q20_irq_storm;
+ bool msm_slim_q20_log;
+ void (*msm_slim_q20_clk_state)(struct q20_au_clk_state *s);
++bool msm_slim_q20_adopt_sat;
++bool msm_slim_q20_sat_cap;
+ #else
+ #define MSM_SLIM_Q20	0
+ #define msm_slim_q20_answer_sat	true
+@@ -388,6 +394,8 @@ struct msm_slim_ctrl {
+ 	struct delayed_work	q20_watch;
+ 	u32			q20_seen[5];
+ 	bool			q20_seen_valid;
++	/* adoptsat: a satellite was adopted (or tried and failed): no other */
++	bool			q20_adopted;
+ #endif
+ };
+ 
+@@ -853,8 +861,19 @@ static irqreturn_t msm_slim_interrupt(int irq, void *d)
+ 				mt == SLIM_MSG_MT_SRC_REFERRED_USER) {
+ 			u8 laddr = (u8)((rx_buf[0] >> 16) & 0xFF);
+ 			struct msm_slim_sat *sat = addr_to_sat(dev, laddr);
++			bool q20_adopt = false;
+ 			if (sat)
+ 				msm_sat_enqueue(sat, rx_buf, len);
++#if MSM_SLIM_Q20
++			/*
++			 * adoptsat: the receive thread decides whether this
++			 * address is the satellite (msm_slim_q20_adopt()).
++			 */
++			else if (msm_slim_q20_adopt_sat &&
++				 msm_slim_q20_answer_sat)
++				q20_adopt = !msm_slim_rx_enqueue(dev, rx_buf,
++								 len);
++#endif
+ 			else
+ 				dev_err(dev->dev, "unknown sat:%d message",
+ 						laddr);
+@@ -867,6 +886,8 @@ static irqreturn_t msm_slim_interrupt(int irq, void *d)
+ 			mb();
+ 			if (sat)
+ 				queue_work(sat->wq, &sat->wd);
++			if (q20_adopt)
++				complete(&dev->rx_msgq_notify);
+ 		} else if (mt == SLIM_MSG_MT_CORE &&
+ 			mc == SLIM_MSG_MC_REPORT_PRESENT) {
+ 			u8 e_addr[6];
+@@ -1594,6 +1615,146 @@ static int msm_sat_define_ch(struct msm_slim_sat *sat, u8 *buf, u8 len, u8 mc)
+ 	return ret;
+ }
+ 
++#if MSM_SLIM_Q20
++/* The message codes of the satellite protocol above (requests and replies). */
++static bool msm_slim_q20_sat_mc(u8 mc)
++{
++	switch (mc) {
++	case SLIM_USR_MC_REPORT_SATELLITE:
++	case SLIM_USR_MC_ADDR_QUERY:
++	case SLIM_USR_MC_DEFINE_CHAN:
++	case SLIM_USR_MC_DEF_ACT_CHAN:
++	case SLIM_USR_MC_CHAN_CTRL:
++	case SLIM_USR_MC_RECONFIG_NOW:
++	case SLIM_USR_MC_REQ_BW:
++	case SLIM_USR_MC_CONNECT_SRC:
++	case SLIM_USR_MC_CONNECT_SINK:
++	case SLIM_USR_MC_DISCONNECT_PORT:
++		return true;
++	}
++	return false;
++}
++
++/* The manager's own logical address (the driver's "la == 0xFF" above). */
++#define MSM_SLIM_Q20_LA_MGR	0xFF
++
++/* Did this manager assign la (the controller's address table)? */
++static bool msm_slim_q20_assigned(struct msm_slim_ctrl *dev, u8 la)
++{
++	struct slim_controller *ctrl = &dev->ctrl;
++	bool found = false;
++	int i;
++
++	mutex_lock(&ctrl->m_ctrl);
++	for (i = 0; i < ctrl->num_dev; i++)
++		if (ctrl->addrt[i].valid && ctrl->addrt[i].laddr == la)
++			found = true;
++	mutex_unlock(&ctrl->m_ctrl);
++	return found;
++}
++
++/* satcap: the message slim_sat_rxprocess() sends after a present report. */
++static int msm_slim_q20_send_cap(struct msm_slim_ctrl *dev,
++				 struct msm_slim_sat *sat)
++{
++	struct slim_msg_txn txn;
++	u8 wbuf[4] = { SAT_MAGIC_LSB, SAT_MAGIC_MSB, SAT_MSG_VER,
++		       SAT_MSG_PROT };
++
++	memset(&txn, 0, sizeof(txn));
++	txn.mc = SLIM_USR_MC_MASTER_CAPABILITY;
++	txn.mt = SLIM_MSG_MT_SRC_REFERRED_USER;
++	txn.dt = SLIM_MSG_DEST_LOGICALADDR;
++	txn.la = sat->satcl.laddr;
++	txn.rl = 8;
++	txn.wbuf = wbuf;
++	txn.len = 4;
++	return msm_xfer_msg(&dev->ctrl, &txn);
++}
++
++/*
++ * adoptsat (msm_slim_q20_adopt_sat): a satellite-protocol message (user
++ * message type) from a logical address that no satellite object has, passed
++ * on by the interrupt handler.  Runs in the receive thread, where the
++ * present-report path makes satellite objects too.
++ *
++ * The audio DSP's satellite keeps the logical address BB10's manager gave
++ * it, and the state it reached with that manager: it does not report present
++ * again, not even after the bus is booted anew, and sends its requests
++ * (CONNECT_SRC, RECONFIG_NOW, ...) to whatever manager runs.  The first
++ * such request from an address that is not the manager's and not one this
++ * manager assigned, with a satellite message code, makes that address the
++ * satellite: an object like the one the present-report path makes (added to
++ * the bus, channel table allocated), its capability exchange counted as
++ * done since BB10's manager made it, or, with the word satcap,
++ * MASTER_CAPABILITY sent to it first.  Then the message is handed to
++ * slim_sat_rxprocess() as any satellite message is, which serves it and
++ * sends GENERIC_ACK.  One satellite at most; messages from other unknown
++ * addresses are dropped with a (rate limited) line, as before.
++ */
++static void msm_slim_q20_adopt(struct msm_slim_ctrl *dev, u8 *buf, u8 len,
++			       u8 mc, u8 mt)
++{
++	static DEFINE_RATELIMIT_STATE(rs, 10 * HZ, 10);
++	u8 la = buf[2];
++	struct msm_slim_sat *sat = addr_to_sat(dev, la);
++	const char *why = NULL;
++	int ret;
++
++	if (!sat) {
++		if (dev->q20_adopted)
++			why = "one satellite was adopted already";
++		else if (la == MSM_SLIM_Q20_LA_MGR)
++			why = "the manager's own address";
++		else if (!msm_slim_q20_sat_mc(mc))
++			why = "not a satellite message code";
++		else if (msm_slim_q20_assigned(dev, la))
++			why = "an address this manager assigned";
++		else if (dev->nsats >= MSM_MAX_NSATS)
++			why = "no room for another satellite";
++	}
++	if (why) {
++		if (__ratelimit(&rs))
++			dev_err(dev->dev, "unknown sat:%d message (mc 0x%02x mt %u len %u): not adopted: %s\n",
++				la, mc, mt, len, why);
++		return;
++	}
++	if (!sat) {
++		dev->q20_adopted = true;
++		sat = msm_slim_alloc_sat(dev);
++		if (!sat) {
++			dev_err(dev->dev, "Q20: satellite at 0x%02x not adopted: no memory\n",
++				la);
++			return;
++		}
++		sat->satcl.laddr = la;
++		sat->satch = kzalloc(MSM_MAX_SATCH * sizeof(struct msm_sat_chan),
++				     GFP_KERNEL);
++		ret = sat->satch ? slim_add_device(&dev->ctrl, &sat->satcl) :
++				   -ENOMEM;
++		if (ret) {
++			/* Never matched again: nothing talks from 0xFF. */
++			sat->satcl.laddr = MSM_SLIM_Q20_LA_MGR;
++			dev_err(dev->dev, "Q20: satellite at 0x%02x not adopted: %d\n",
++				la, ret);
++			return;
++		}
++		sat->sent_capability = true;
++		dev_info(dev->dev, "Q20: satellite adopted at logical address 0x%02x (%u) from its first message (mc 0x%02x mt %u len %u): %s\n",
++			 la, la, mc, mt, len, msm_slim_q20_sat_cap ?
++			 "MASTER_CAPABILITY is sent first (satcap)" :
++			 "the capability exchange BB10's manager made is counted as done");
++		if (msm_slim_q20_sat_cap) {
++			ret = msm_slim_q20_send_cap(dev, sat);
++			dev_info(dev->dev, "Q20: satellite 0x%02x: MASTER_CAPABILITY sent: %d\n",
++				 la, ret);
++		}
++	}
++	msm_sat_enqueue(sat, (u32 *)buf, len);
++	queue_work(sat->wq, &sat->wd);
++}
++#endif
++
+ static void msm_slim_rxwq(struct msm_slim_ctrl *dev)
+ {
+ 	u8 buf[40];
+@@ -1603,6 +1764,14 @@ static void msm_slim_rxwq(struct msm_slim_ctrl *dev)
+ 		len = buf[0] & 0x1F;
+ 		mt = (buf[0] >> 5) & 0x7;
+ 		mc = buf[1];
++#if MSM_SLIM_Q20
++		/* Only adoptsat queues these here (msm_slim_interrupt()). */
++		if (mt == SLIM_MSG_MT_DEST_REFERRED_USER ||
++		    mt == SLIM_MSG_MT_SRC_REFERRED_USER) {
++			msm_slim_q20_adopt(dev, buf, len, mc, mt);
++			return;
++		}
++#endif
+ 		if (mt == SLIM_MSG_MT_CORE &&
+ 			mc == SLIM_MSG_MC_REPORT_PRESENT) {
+ 			u8 laddr;

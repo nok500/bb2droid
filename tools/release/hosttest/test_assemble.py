@@ -120,6 +120,16 @@ def kernel(folder, devmem=True, state=None, sha256=None, defconfig='q20_android_
         'CONFIG_Q20_TMPFS_USER_XATTR=y' if devmem else '# CONFIG_Q20_TMPFS_USER_XATTR is not set',
         '# CONFIG_SECURITY_DMESG_RESTRICT is not set' if devmem else 'CONFIG_SECURITY_DMESG_RESTRICT=y',
         'CONFIG_DEVMEM=y' if devmem else '# CONFIG_DEVMEM is not set',
+        # the speaker card of the test configuration (q20_audio= and q20_audio_amp= of development.json)
+        'CONFIG_Q20_AUDIO_PROBE=y' if devmem else '# CONFIG_Q20_AUDIO_PROBE is not set',
+        'CONFIG_Q20_AUDIO_PLAY=y' if devmem else '# CONFIG_Q20_AUDIO_PLAY is not set',
+        # the other test aids development.json switches on (q20_idle=, q20_torch=, q20_cam=, q20_cpufreq=,
+        # q20_screenoff=)
+        'CONFIG_Q20_IDLE=y' if devmem else '# CONFIG_Q20_IDLE is not set',
+        'CONFIG_Q20_TORCH=y' if devmem else '# CONFIG_Q20_TORCH is not set',
+        'CONFIG_Q20_CAMERA_PROBE=y' if devmem else '# CONFIG_Q20_CAMERA_PROBE is not set',
+        'CONFIG_Q20_CPUFREQ_MUX=y' if devmem else '# CONFIG_Q20_CPUFREQ_MUX is not set',
+        'CONFIG_Q20_SCREENOFF=y' if devmem else '# CONFIG_Q20_SCREENOFF is not set',
         'CONFIG_INITRAMFS_SOURCE="%s"' % ('/src/initramfs.list' if devmem else ''),
         # the GPU microcode both Android configurations build in
         'CONFIG_EXTRA_FIRMWARE="%s"' % firmware, '']).encode())
@@ -145,7 +155,7 @@ def ramdisk(path, more=()):
     return write(path, packed.getvalue())
 
 
-def image(path, label, certificate=None, hwtest=False, properties=(), ext4=True):
+def image(path, label, certificate=None, hwtest=False, properties=(), ext4=True, audio_hal=False):
     data = bytearray(noise(label, 1 << 16))
     data[0x438:0x43A] = b'\x53\xef' if ext4 else b'\x3a\xff'
     text = b'\nro.build.type=userdebug\n' + b''.join(b'%s\n' % line.encode() for line in properties)
@@ -154,6 +164,8 @@ def image(path, label, certificate=None, hwtest=False, properties=(), ext4=True)
                 b'" >\n      <seinfo value="platform" />\n    </signer>\n</policy>\n'
     if hwtest:
         text += b'\0Q20HwTest\0'
+    if audio_hal:
+        text += b'\0audio.primary.msm8960.so\0'
     data[0x2000:0x2000 + len(text)] = text
     return write(path, bytes(data))
 
@@ -242,6 +254,17 @@ def setUpModule():
     dev_boot_config(os.path.join(inputs, 'dev-bt-off-last.json'), lambda words: words + ['q20_bt=off'])
     dev_boot_config(os.path.join(inputs, 'dev-bt-options.json'),
                     lambda words: [w for w in words if not w.startswith('q20_bt=')] + ['q20_bt=on,wake=high'])
+    image(os.path.join(inputs, 'vendor-audio.img'), 'vendor-audio', audio_hal=True)
+    image(os.path.join(inputs, 'vendor-std-audio.img'), 'vendor-std-audio', audio_hal=True,
+          properties=['ro.vendor.q20.flavour=standard'])
+    dev_boot_config(os.path.join(inputs, 'dev-no-audio.json'),
+                    lambda words: [w for w in words if not w.startswith('q20_audio=') and not w.startswith('q20_audio_amp=')])
+    dev_boot_config(os.path.join(inputs, 'dev-audio-dsp-last.json'), lambda words: words + ['q20_audio=dsp'])
+    dev_boot_config(os.path.join(inputs, 'dev-no-audio-amp.json'),
+                    lambda words: [w for w in words if not w.startswith('q20_audio_amp=')])
+    dev_boot_config(os.path.join(inputs, 'dev-audio-plain.json'),
+                    lambda words: [w for w in words if not w.startswith('q20_audio=') and not w.startswith('q20_audio_amp=')]
+                    + ['q20_audio=play', 'q20_audio_amp=pm:18,low'])
     write(os.path.join(inputs, 'own.der'), OWN_CERT)
     write(os.path.join(inputs, 'other.der'), b'\x30\x82\x01\x00' + noise('another certificate', 256))
     W['in'] = inputs
@@ -311,7 +334,9 @@ class Accepted(unittest.TestCase):
         info = folder_bytes(out)['release-info.txt'].decode()
         for line in ('usb_root_shell=1', 'ramdisk_debug=1', 'kernel_devmem=1', 'android_build_type=userdebug',
                      'platform_cert_is_aosp_test=0', 'source_date_epoch=not set', 'build_record=none',
-                     'image_ro.vendor.q20.flavour=not found', 'bluetooth_hal=0', 'command_line_q20_bt=on'):
+                     'image_ro.vendor.q20.flavour=not found', 'bluetooth_hal=0', 'command_line_q20_bt=on',
+                     'audio_hal_caf=0', 'command_line_q20_audio=play,pll4vote,rebootbus,adoptsat',
+                     'command_line_q20_audio_amp=pm:18'):
             self.assertIn(line + '\n', info)
         self.assertIn('NOTE: no build record', output)
         self.assertNotIn(W['work'], info)
@@ -400,6 +425,21 @@ class Accepted(unittest.TestCase):
         self.assertEqual(status, 0, output)
         self.assertIn('command_line_q20_bt=off\n', folder_bytes(out)['release-info.txt'].decode())
 
+    def test_audio_hal_with_its_kernel_switches(self):
+        for boot, switch, amp in ((None, 'play,pll4vote,rebootbus,adoptsat', 'pm:18'),
+                                  (os.path.join(W['in'], 'dev-audio-plain.json'), 'play', 'pm:18,low')):
+            status, output, out = run('dev', replace={'vendor': 'vendor-audio.img'}, boot=boot)
+            self.assertEqual(status, 0, output)
+            info = folder_bytes(out)['release-info.txt'].decode()
+            for line in ('audio_hal_caf=1', 'command_line_q20_audio=' + switch, 'command_line_q20_audio_amp=' + amp):
+                self.assertIn(line + '\n', info)
+        # Without the CAF HAL (the stub) the switches are not required.
+        status, output, out = run('dev', boot=os.path.join(W['in'], 'dev-no-audio.json'))
+        self.assertEqual(status, 0, output)
+        info = folder_bytes(out)['release-info.txt'].decode()
+        for line in ('audio_hal_caf=0', 'command_line_q20_audio=off', 'command_line_q20_audio_amp=none'):
+            self.assertIn(line + '\n', info)
+
     def test_same_inputs_same_bytes(self):
         first = run('dev', environment={'SOURCE_DATE_EPOCH': '1700000000'})
         second = run('dev', environment={'SOURCE_DATE_EPOCH': '1700000000'})
@@ -483,6 +523,24 @@ class Refused(unittest.TestCase):
             os.path.join(W['in'], 'boot', 'std-bt-off.json'), ['q20_bt=off']), record=self.record(
             'std-bt', change=lambda r: r['images']['vendor.img']['files'].append(assemble.BLUETOOTH_HAL_FILES[0])))
 
+    def test_audio_hal_without_its_kernel_switches(self):
+        self.refused('has no q20_audio= instead of q20_audio=play', 'dev', replace={'vendor': 'vendor-audio.img'},
+                     boot=os.path.join(W['in'], 'dev-no-audio.json'))
+        self.refused('has q20_audio=dsp instead of q20_audio=play', 'dev', replace={'vendor': 'vendor-audio.img'},
+                     boot=os.path.join(W['in'], 'dev-audio-dsp-last.json'))
+        self.refused('has no q20_audio_amp= instead of q20_audio_amp=', 'dev', replace={'vendor': 'vendor-audio.img'},
+                     boot=os.path.join(W['in'], 'dev-no-audio-amp.json'))
+        # The build record's file list alone is enough to know that the HAL is there.
+        record = self.record('dev-audio', flavour_name='dev', system='system.img', vendor='vendor.img',
+                             change=lambda r: r['images']['vendor.img']['files'].append(assemble.AUDIO_HAL_FILE))
+        self.refused('the vendor image has the CAF audio HAL', 'dev', record=record,
+                     boot=os.path.join(W['in'], 'dev-no-audio.json'))
+        # A standard image never has it (the flavour fixes Q20_AUDIO_HAL=stub); found in the record or in the bytes.
+        self.refused('the vendor image has the CAF audio HAL', 'standard', record=self.record(
+            'std-audio', change=lambda r: r['images']['vendor.img']['files'].append(assemble.AUDIO_HAL_FILE)))
+        self.refused('the vendor image has the CAF audio HAL', 'standard', replace={'vendor': 'vendor-std-audio.img'},
+                     record=self.record('std-audio-bytes', vendor='vendor-std-audio.img'))
+
     # ---- the build record
     def record(self, name, change=None, **arguments):
         return build_record(os.path.join(W['in'], 'records', name + '.json'), change=change, **arguments)
@@ -523,6 +581,8 @@ class Refused(unittest.TestCase):
                 'radio-%s' % os.path.basename(path), change=lambda r, path=path: r['images']['vendor.img']['files'].append(path)))
         self.refused('Q20_FIRMWARE_IN_IMAGE=true', 'standard', record=self.record(
             'radio-switch', change=lambda r: r['switches'].update(Q20_FIRMWARE_IN_IMAGE='true')))
+        self.refused('Q20_AUDIO_HAL=caf', 'standard', record=self.record(
+            'audio-switch', change=lambda r: r['switches'].update(Q20_AUDIO_HAL='caf')))
         self.refused('no file list', 'standard', record=self.record(
             'nolist', change=lambda r: r['images']['vendor.img'].update(files=None)))
 

@@ -376,6 +376,34 @@ It remains under its original licence.
 
 It remains under its original licence.
 
+### B7. Qualcomm MSM8960 audio HAL (followmsi fork of the CAF audio HAL)
+
+- **Purpose here:** `android/patches/hardware_qcom-caf_msm8960_audio-q20-voice-call-switch.patch`,
+  written for this project: a build switch, `AUDIO_FEATURE_DISABLED_VOICE_CALL`, under which the
+  HAL starts no voice call, never loads the CSD client and writes no voice mixer control. The
+  device tree sets it. The patched HAL, `audio.primary.msm8960`, plays to the speaker in `dev`
+  images.
+- **Upstream:** <https://github.com/followmsi/android_hardware_qcom_audio>, branch
+  `lineage-19.1-caf-msm8960` (commit `7d62e7d4ccbd600b09210c51bd2ab44853b484de`; C4).
+- **Licence:** `Apache-2.0`, <https://www.apache.org/licenses/LICENSE-2.0>, per the headers of
+  the two source files the patch changes (`hal/voice.c`, `hal/msm8960/platform.c`); the third
+  file, `hal/Android.mk`, has no header. The project has no top-level licence file (C4).
+- **Required notice** (the headers of the changed files):
+
+  > Copyright (c) 2013-2015, The Linux Foundation. All rights reserved.
+  > Not a Contribution.
+  >
+  > Copyright (C) 2013 The Android Open Source Project
+
+  (`hal/voice.c` says 2013-2014 for The Linux Foundation.) The patch keeps both headers
+  unchanged.
+- **Modified by bb2droid:** yes, by that patch.
+- **Where it ends up:** patch file in this repository; the patched HAL
+  (`/vendor/lib/hw/audio.primary.msm8960.so`) is in `dev` images only; `standard` images carry
+  AOSP's stub HAL instead.
+
+It remains under its original licence.
+
 ---
 
 ## C. Fetched at build or install time
@@ -494,9 +522,10 @@ They remain under their original licences.
   Linux Foundation. All rights reserved." (BSD-3-Clause); `audio/hal/audio_hw.c`,
   "Copyright (c) 2013-2016, The Linux Foundation. All rights reserved." and "Copyright (C)
   2013 The Android Open Source Project" (Apache-2.0).
-- **Modified by bb2droid:** no (A2 reuses part of `display/libgralloc` in the device tree).
+- **Modified by bb2droid:** `audio` by the patch of B7; `display` and `media` no (A2 reuses
+  part of `display/libgralloc` in the device tree).
 - **Where it ends up:** fetched at build time; the modules the product selects are built
-  into release images.
+  into release images (from `audio`, `audio.primary.msm8960` in `dev` images only).
 
 They remain under their original licences.
 

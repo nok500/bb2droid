@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The bb2droid Authors
+// BlackBerry Classic (Q20) — camera.q20: a camera HAL module for the torch only (Quick Settings flashlight tile).
+// /vendor/lib/hw/camera.q20.so; android.hardware.camera.provider@2.4-impl opens it with hw_get_module("camera")
+// (ro.hardware.camera=q20, camera.prop). What it offers and why: top of camera.c; the torch: torch.h.
+// Log tag camera.q20 (logcat -s camera.q20). Host test: hosttest/run.sh.
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_shared {
+    name: "camera.q20",
+    vendor: true,
+    relative_install_path: "hw",
+    srcs: [
+        "camera.c",
+        "torch.c",
+        "torch_node.c",
+    ],
+    // C11: hardware/camera_common.h and system/camera_metadata.h both declare the typedef camera_metadata_t,
+    // which C99 refuses (-Wtypedef-redefinition).
+    c_std: "gnu11",
+    header_libs: ["libhardware_headers"],
+    shared_libs: [
+        "libcamera_metadata",
+        "liblog",
+    ],
+    cflags: [
+        "-DLOG_TAG=\"camera.q20\"",
+        "-Wall",
+        "-Werror",
+        "-Wextra",
+        "-Wno-unused-parameter",
+    ],
+}

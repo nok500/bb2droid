@@ -117,7 +117,8 @@ repository: it describes one handset. Publish only the layout facts that hold fo
      the program's SPMI path, as read from the program. The stock daemon kept running.
      Since the stage 3 runs below, `off` also runs `bb10/afp-timer off` and `on` runs
      `afp-timer on`: `PAUSED` and `RESTORED` then need the AFP timer's enable (`0x1645` bit 7)
-     to read 0 or 1 as well.
+     to read 0 or 1 as well. On the phone that way: `off` gave `PAUSED` (`0x857` `0x00`,
+     `0x86B` `0x00`, `0x1645` `0x07`), `on` gave `RESTORED` (`0x80`, `0x80`, `0x87`).
 6. **The loader's clock and masked section**: done, with the Passport build of the loader
    (`DEVICE=passport bb10/loader/build.sh`), run as root from a folder under `/var/rootdata` after
    `pathtrust`. `handoff-loader info` sees four cores, measures the MPM counter from CPU0 and CPU1

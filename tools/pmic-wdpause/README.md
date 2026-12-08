@@ -30,7 +30,9 @@ The registers decide, never an exit code. On a phone that the program does
 not treat as its SPMI family, `-d` writes the Classic's SSBI registers instead and leaves these
 two on, and `-e` starts a second watchdog daemon that does not return; the tool handles both.
 On the Passport `off` and `on` were run on the phone on 2026-12-08: both watchdogs paused and
-came back, and `-e 6` returned at once, so it is in the SPMI family.
+came back, and `-e 6` returned at once, so it is in the SPMI family. With `afp-timer` (the same
+day, later): `off` returned `PAUSED` with `0x857` and `0x86B` at `0x00` and `0x1645` at `0x07`,
+and `on` returned `RESTORED` with them back at `0x80`, `0x80` and `0x87`.
 
 The only commands it runs are `physmem-read pmicwd`, `watchdog -d 6` / `-e 6` and
 `afp-timer off` / `on`. It writes

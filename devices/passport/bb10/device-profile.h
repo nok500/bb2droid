@@ -24,9 +24,10 @@
 #define DEV_TZ_RAM_FIRST 0x0FC00000u
 #define DEV_TZ_RAM_LAST 0x0FD5FFFFu
 
-/* Timer and watchdog block: DEV_KPSS_BASE. Not measured. MSM8974 has no KPSS timer block of the
- * MSM8960 kind: its watchdog is a block of its own, and the payload's timer code needs a new
- * model before this can be one address (devices/passport/README.md). */
+/* Timer and watchdog block: DEV_KPSS_BASE. MSM8974 has no KPSS block of the MSM8960 kind. Measured
+ * on the phone: the AP watchdog is a page of its own at 0xF9017000 (BB10 runs it, bite at 26 s),
+ * and the 32768 Hz clock is the MPM sleep counter at 0xFC4A3000. The payload and the loader need
+ * two pages, not one, before these become profile values (devices/passport/README.md). */
 
 /* The preserved-memory region the stock startup reserves (asinfo "preservedmem"), and the tail of
  * it that the stock software leaves unused (where the trace object and the park page are

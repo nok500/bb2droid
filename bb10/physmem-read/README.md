@@ -20,6 +20,11 @@ itself.
 
 ## Commands
 
+The predefined sets, `tlmm`, `ssbi` and `pmicwd` read MSM8960 and PM8922 addresses, so they are
+built only for a device profile that says `DEV_SOC_MSM8960` (the Classic's). For another SoC the
+tool has `alloc` and `peek` only, and it needs only TrustZone RAM from the profile, so it can be
+built while the rest of a new phone's profile is still being measured.
+
 ```
 physmem-read [-l logfile] [--risky] <command>
 ```

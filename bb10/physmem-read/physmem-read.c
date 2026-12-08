@@ -11,6 +11,11 @@
  *     ssbi <reg hex> [count]        PM8922 SSBI read through /dev/pmic
  *     pmicwd                        SSBI 0x2B1 0x002 0x0E8 0x019 0x01A 0x01C 0x218
  *
+ * The predefined sets, tlmm, ssbi and pmicwd hold MSM8960 and PM8922 addresses, so they are
+ * built only for a profile that says DEV_SOC_MSM8960; for another SoC the tool has alloc and
+ * peek, which read only what the caller names. It needs only TrustZone RAM from the profile,
+ * so it may be built with a profile that is not complete yet (TIO_PARTIAL_PROFILE).
+ *
  * There is no way to write a physical address or a register in this program. Every mapping of
  * a caller-chosen physical address goes through tio_map_ro() (PROT_READ|PROT_NOCACHE). The one
  * writable mapping is the anonymous buffer `alloc` asks the kernel for and fills with a pattern.
@@ -24,6 +29,7 @@
 #include <devctl.h>
 #include <sys/neutrino.h>
 
+#define TIO_PARTIAL_PROFILE
 #include "../common/toolio.h"
 
 #define PEEK_MAX_WORDS 4096u
@@ -44,11 +50,13 @@ static int usage(void)
 {
     out("usage: physmem-read [-l logfile] [--risky] <command>\n"
         "  alloc [MiB=4]\n"
-        "  peek <pa hex> <count> [4|1]\n"
-        "  wdt | smem | imem | rpm | gic\n"
-        "  tlmm [first last]\n");
-    out("  ssbi <reg hex> [count]\n"
+        "  peek <pa hex> <count> [4|1]\n");
+#if defined(DEV_SOC_MSM8960)
+    out("  wdt | smem | imem | rpm | gic\n"
+        "  tlmm [first last]\n"
+        "  ssbi <reg hex> [count]\n"
         "  pmicwd\n");
+#endif
     return tio_end(1, "usage");
 }
 
@@ -215,11 +223,6 @@ static int cmd_alloc(uint32_t mib)
 
 /* ---------- peek and the predefined sets ---------- */
 
-static const char *block_verdict(int rc, const char *ok)
-{
-    return rc == 0 ? ok : rc == 4 ? "READ-FAULT" : rc == 6 ? "REFUSED" : "MAP-FAILED";
-}
-
 static int cmd_peek(uint32_t pa, uint32_t count, int width)
 {
     struct tio_map map;
@@ -238,6 +241,14 @@ static int cmd_peek(uint32_t pa, uint32_t count, int width)
     }
     tio_unmap(&map);
     return tio_end(0, "PEEK-OK");
+}
+
+#if defined(DEV_SOC_MSM8960)
+/* ---------- MSM8960 and PM8922 only: fixed addresses ---------- */
+
+static const char *block_verdict(int rc, const char *ok)
+{
+    return rc == 0 ? ok : rc == 4 ? "READ-FAULT" : rc == 6 ? "REFUSED" : "MAP-FAILED";
 }
 
 /* Reads the listed offsets of one block. values[] receives them. Returns an exit code. */
@@ -512,6 +523,7 @@ static int cmd_pmicwd(void)
         values[4], values[4] >> 7 & 1, values[3], values[5], values[5] >> 3 & 1, values[6]);
     return tio_end(0, "PMICWD-OK");
 }
+#endif /* DEV_SOC_MSM8960 */
 
 int main(int argc, char **argv)
 {
@@ -535,6 +547,7 @@ int main(int argc, char **argv)
             return usage();
         return cmd_peek(a, b, (int)width);
     }
+#if defined(DEV_SOC_MSM8960)
     if (strcmp(command, "wdt") == 0 && count == 0)
         return cmd_wdt();
     if (strcmp(command, "smem") == 0 && count == 0)
@@ -561,5 +574,6 @@ int main(int argc, char **argv)
     }
     if (strcmp(command, "pmicwd") == 0 && count == 0)
         return cmd_pmicwd();
+#endif
     return usage();
 }

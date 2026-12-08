@@ -64,9 +64,18 @@ repository: it describes one handset. Publish only the layout facts that hold fo
    folder afterwards (the phone has no `rmdir`; `rm -r` does it). The table of contents is the
    region's first page, as on the Classic, and after the stock objects 992 KiB at its end are
    free (`DEV_PMEM_TAIL_*`, `PMEM_TAIL`).
-4. **Stock processes**: which ones service the watchdogs, and under which names; the SCM buffer
+4. **AP watchdog and clock**: done, with `physmem-read peek` (the Passport build has only `alloc`
+   and `peek`). The watchdog is a block of its own at `0xF9017000`, laid out as in the kernel's
+   `msm_watchdog_v2.c` (pet +0x04, enable +0x08, status +0x0C, bark +0x10, bite +0x14, at 32768
+   Hz). BB10 runs it with a bark of 25 s and a bite of 26 s, about half the Classic's, and the
+   status count stays under 2 s since the last pet. The 32768 Hz MPM sleep counter at
+   `0xFC4A3000` (a plain 32-bit up-counter at offset 0, read-only) is the clock the payload can
+   count in, at the Classic's rate. So the Classic's one timer and watchdog block
+   (`DEV_KPSS_BASE`) becomes two pages here, which is a change to the payload and the loader
+   before it is a profile value.
+5. **Stock processes**: which ones service the watchdogs, and under which names; the SCM buffer
    windows (`DEV_SCM_WINDOWS`) belong to that study.
-5. **The memory banks given to Linux** (`LINUX_BANKS`) are a decision of the kernel series, not
+6. **The memory banks given to Linux** (`LINUX_BANKS`) are a decision of the kernel series, not
    a measurement: the free RAM is `0x11850200`–`0x5FFFFFFF` and the whole high bank.
 
 Do not run a tool built for the Classic on a Passport. `physmem-read` and `register-dump` read

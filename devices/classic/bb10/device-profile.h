@@ -22,6 +22,10 @@
 /* Every value below is measured: every tool may be built with this profile. */
 #define DEV_PROFILE_COMPLETE 1
 
+/* The SoC family: tools with MSM8960 and PM8922 register addresses in their code (physmem-read's
+ * predefined sets) are built only for a profile that says so. */
+#define DEV_SOC_MSM8960 1
+
 /* TrustZone RAM (asinfo "tz"). A non-secure read of it may raise an external abort. */
 #define DEV_TZ_RAM_FIRST 0x8F700000u
 #define DEV_TZ_RAM_LAST 0x8F7FFFFFu

@@ -78,10 +78,13 @@ if grep -Ew 'mcr|mcrr|mrc|mrs|msr|cpsid|cpsie|cps|svc|smc' "$dis"; then
 fi
 
 # Check 3: call sites. mmap64 twice (the anonymous buffer in alloc_anonymous, the read-only mapping
-# in tio_map_ro), devctlv once (PMIC read byte).
+# in tio_map_ro), devctlv once (PMIC read byte) for an MSM8960 profile, which builds the PM8922
+# commands, and never for another SoC, which has only alloc and peek.
 calls() { grep -c "bl.*<$1@plt>" "$dis" || true; }
+devctl_sites=0
+grep -Eq '^#define DEV_SOC_MSM8960 1$' "$profile/device-profile.h" && devctl_sites=1
 [[ $(calls mmap64) == 2 ]] || { echo "expected 2 mmap64 call sites, found $(calls mmap64)" >&2; exit 1; }
-[[ $(calls devctlv) == 1 ]] || { echo "expected 1 devctlv call site, found $(calls devctlv)" >&2; exit 1; }
+[[ $(calls devctlv) == "$devctl_sites" ]] || { echo "expected $devctl_sites devctlv call site(s), found $(calls devctlv)" >&2; exit 1; }
 # The call inside tio_map_ro passes prot 0x900 (PROT_READ|PROT_NOCACHE) and nothing writable.
 awk '/<tio_map_ro>:/{f=1} f&&/^$/{f=0} f' "$dis" > "$work/$name.tio_map_ro.txt"
 grep -q 'bl.*<mmap64@plt>' "$work/$name.tio_map_ro.txt" || { echo "tio_map_ro does not call mmap64" >&2; exit 1; }

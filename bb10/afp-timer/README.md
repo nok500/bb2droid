@@ -85,6 +85,12 @@ the block relocked. It says nothing about QNX, the real SPMI server or the real 
 
 ## On the phone
 
+Tried on the Passport (2026-12-08, build `f14f4ed0…`, BB10 running, no handoff): `status` read
+`0x87`; `off` wrote `0xA5`, `0x07`, `0x00` (each status 1) and read back `0x07`; `physmem-read
+pmicwd` then showed `0x1645` = `0x07` with `0x86B` untouched; `on` wrote `0xA5`, `0x87`, `0x00`
+and read back `0x87`. BB10 kept running throughout.
+
+
 As root, from a folder under `/var/rootdata` after `/proc/boot/pathtrust "!<file>"`, as for the
 other tools. For a stage 3 handoff, after `pmic-wdpause off` returned `PAUSED`:
 

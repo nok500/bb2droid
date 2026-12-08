@@ -7,8 +7,9 @@
 
 The same memory policy as device-profile.h next to this file, for make-payload.py. The values
 below come from the BB10 RAM map of a Passport (devices/passport/hardware/memory-map.csv); none
-is copied from devices/classic. PMEM_TAIL, SCM_WINDOWS and LINUX_BANKS are not set yet, so the
-raise at the end still stops make-payload.py from loading this profile.
+is copied from devices/classic; PMEM_TAIL comes from pmem-object list and toc. SCM_WINDOWS and
+LINUX_BANKS are not set yet, so the raise at the end still stops make-payload.py from loading
+this profile.
 
   RAM_LO, RAM_LAST   first and last physical address of RAM
   HARD_DENY          list of four (first, last, description): ranges a blob never writes
@@ -27,14 +28,14 @@ HARD_DENY = [
     (0x60000000, 0x7FFFFFFF, "not RAM: the hole between the two banks"),
     (0x00E0D000, 0x11850FFF, "startup log, boot records, ramdump, logging, firmware, SMEM, tz, EFS, BB10 boot image"),
     (0x00000000, 0x00004FFF, "page zero, low sysram, reset_info page"),
-    (0x0000D000, 0x0000DFFF, "preservedmem TOC (first page, assumed as on the Classic)"),
+    (0x0000D000, 0x0000DFFF, "preservedmem TOC (first page)"),
 ]
-# PMEM_TAIL: not measured (pmem-object toc shows the free tail of 0x0000D000..0x00E0CFFF).
+PMEM_TAIL = (0x00D15000, 0x00E0CFFF)          # tail of the BB10 preserved-memory area that the stock software leaves unused
 RING_HALVES = (0x00005000, 0x00009000)        # ringbuffer and inactive_ringbuffer, below preserved memory
 RING_LEN = 0x4000
 # SCM_WINDOWS: not measured; part of the TrustZone watchdog study.
 SCM_DENY = 1                                  # index in HARD_DENY of the range those windows are cut out of
 # LINUX_BANKS: not decided. It follows the kernel's memory layout (where it is loaded, which
 # part of the low bank it can use), which the MSM8974 kernel series has yet to settle.
-raise RuntimeError("devices/passport is partly measured: PMEM_TAIL, SCM_WINDOWS and LINUX_BANKS are missing "
+raise RuntimeError("devices/passport is partly measured: SCM_WINDOWS and LINUX_BANKS are missing "
                    "(devices/passport/README.md)")

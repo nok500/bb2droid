@@ -56,27 +56,31 @@ repository: it describes one handset. Publish only the layout facts that hold fo
    refused with "Operation not permitted". The result is `hardware/memory-map.csv`, and from it
    TrustZone RAM, preserved memory, the stock log ring, the four deny ranges and the blob floor.
 2. **Firmware version**, for the header of every file in `bb10/`.
-3. **Preserved memory's free tail** (`DEV_PMEM_TAIL_*`, `PMEM_TAIL`), and whether its first page
-   is its table of contents, as on the Classic (the fourth deny range assumes so): from
-   `pmem-object list` and `toc`, both read-only. `DEVICE=passport bash
-   bb10/preserved-memory/build.sh` builds it for this phone; it is the one tool the incomplete
-   profile allows, and it refuses to work when the stock daemon reports another region.
+3. **Preserved memory**: done, with `pmem-object list` and `toc` (read-only;
+   `DEVICE=passport bash bb10/preserved-memory/build.sh` builds it for this phone, the one tool
+   the incomplete profile allows). It needs root: as devuser, `/dev/preservedmem` and the
+   physical mapping are refused. Root runs it only from a trusted path outside `/dev/shmem`,
+   such as a folder under `/var/rootdata` after `/proc/boot/pathtrust "!<file>"`; remove the
+   folder afterwards (the phone has no `rmdir`; `rm -r` does it). The table of contents is the
+   region's first page, as on the Classic, and after the stock objects 992 KiB at its end are
+   free (`DEV_PMEM_TAIL_*`, `PMEM_TAIL`).
 4. **Stock processes**: which ones service the watchdogs, and under which names; the SCM buffer
    windows (`DEV_SCM_WINDOWS`) belong to that study.
 5. **The memory banks given to Linux** (`LINUX_BANKS`) are a decision of the kernel series, not
    a measurement: the free RAM is `0x11850200`–`0x5FFFFFFF` and the whole high bank.
 
-Do not run a tool built for the Classic on a Passport. `physmem-read`, `register-dump` and
-`pmem-object` read fixed Classic physical addresses, which on this SoC are other registers or no
-device at all; such a read can hang or reset the phone.
+Do not run a tool built for the Classic on a Passport. `physmem-read` and `register-dump` read
+fixed Classic physical addresses, which on this SoC are other registers or no device at all,
+and a Classic build of `pmem-object` expects the Classic's region; such a read can hang or reset
+the phone. Build with `DEVICE=passport`, which allows only what the profile supports.
 
 ## Files
 
 | File | State |
 |---|---|
 | `hardware/memory-map.csv` | The BB10 RAM map, in the form of the Classic's; the `linux` column is not decided |
-| `bb10/device-profile.h` | Memory values filled in; the timer block, the preserved-memory tail and the SCM windows missing; marked incomplete, so only `pmem-object` builds |
-| `bb10/payload-policy.py` | The same memory values; the tail, the SCM windows and the Linux banks missing; raises when loaded |
+| `bb10/device-profile.h` | Memory values filled in; the timer block and the SCM windows missing; marked incomplete, so only `pmem-object` builds |
+| `bb10/payload-policy.py` | The same memory values; the SCM windows and the Linux banks missing; raises when loaded |
 | `bb10/tzwdt-firmware-profile.h` | Skeleton; stops the build |
 
 `boot/` and `android/` come later, in the order of the porting checklist.

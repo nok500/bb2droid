@@ -4,7 +4,7 @@ start,end,size_mib,kind,name,linux
 0x00004000,0x00004fff,0.0,keep,reset_info,
 0x00005000,0x00008fff,0.02,ring,ringbuffer,
 0x00009000,0x0000cfff,0.02,ring,inactive_ringbuffer,
-0x0000d000,0x00e0cfff,14.0,trace,preservedmem (survives a reset; first page assumed to be its table of contents),
+0x0000d000,0x00e0cfff,14.0,trace,preservedmem (survives a reset; first page its table of contents; free tail 0x00d15000-0x00e0cfff),
 0x00e0d000,0x00e3cfff,0.19,keep,"startup_log, persistdata, boot ROM records, hwv, mct, osmetrics, irq counts, hwioconfig, two sysram pages, unlisted pages between",
 0x00e3d000,0x013fbfff,5.75,keep,unnamed (not in the BB10 map),
 0x013fc000,0x013fffff,0.02,keep,ramdump,

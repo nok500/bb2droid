@@ -8,16 +8,16 @@
  *
  * The memory values below come from the BB10 RAM map of a Passport, as tools/ram-map printed
  * it (devices/passport/hardware/memory-map.csv). None is copied from devices/classic: on this
- * phone RAM starts at address 0, and preserved memory lies at the bottom of it. The timer block,
- * the free tail of preserved memory and the SCM buffer windows are not measured yet, so the
- * profile says it is incomplete: bb10/common/toolio.h and bb10/loader/loader-handoff.h then stop
+ * phone RAM starts at address 0, and preserved memory lies at the bottom of it. The free tail of
+ * preserved memory and its table of contents come from pmem-object list and toc. The timer block
+ * and the SCM buffer windows are not measured yet, so the profile says it is incomplete: bb10/common/toolio.h and bb10/loader/loader-handoff.h then stop
  * the build of every tool but pmem-object, which needs only TrustZone RAM and the region, and
  * reads the free tail and the table of contents from the phone.
  */
 #ifndef BB2DROID_DEVICE_PROFILE_H
 #define BB2DROID_DEVICE_PROFILE_H
 
-/* Not every value is measured: DEV_KPSS_BASE, DEV_PMEM_TAIL_* and DEV_SCM_WINDOWS are missing. */
+/* Not every value is measured: DEV_KPSS_BASE and DEV_SCM_WINDOWS are missing. */
 #define DEV_PROFILE_COMPLETE 0
 
 /* TrustZone RAM (asinfo "tz_non_reloc"). A non-secure read of it may raise an external abort. */
@@ -28,10 +28,13 @@
  * MSM8960 kind: its watchdog is a block of its own, and the payload's timer code needs a new
  * model before this can be one address (devices/passport/README.md). */
 
-/* The preserved-memory region the stock startup reserves (asinfo "preservedmem"). Its free tail,
- * DEV_PMEM_TAIL_FIRST and DEV_PMEM_TAIL_LAST, is not measured: pmem-object toc shows it. */
+/* The preserved-memory region the stock startup reserves (asinfo "preservedmem"), and the tail of
+ * it that the stock software leaves unused (where the trace object and the park page are
+ * reserved): after its seven objects, the last of them core_dump, 992 KiB are free. */
 #define DEV_PMEM_BASE 0x0000D000u
 #define DEV_PMEM_SIZE 0x00E00000u
+#define DEV_PMEM_TAIL_FIRST 0x00D15000u
+#define DEV_PMEM_TAIL_LAST 0x00E0CFFFu
 
 /* Lowest physical address the handoff blob may be placed at (end of the second deny range + 1). */
 #define DEV_BLOB_FLOOR 0x11851000u
@@ -40,7 +43,7 @@
  * between the two banks; the startup log and boot records, the ramdump page, the logging region,
  * the other processors' firmware, SMEM, TrustZone, the EFS buffers and the BB10 boot image (to
  * the end of its last page); page zero, the low sysram pages and the reset_info page; the
- * preserved-memory table of contents (its first page, assumed as on the Classic). The stock log
+ * preserved-memory table of contents (its first page: pmem-object toc reads its entries there). The stock log
  * ring at 0x5000..0xCFFF lies between the last two, because the payload writes to it. */
 #define DEV_HARD_DENY                                                                              \
     { 0x60000000u, 0x7FFFFFFFu, 0x00E0D000u, 0x11850FFFu, 0x00000000u, 0x00004FFFu, 0x0000D000u,  \

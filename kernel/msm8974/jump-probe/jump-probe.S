@@ -7,8 +7,8 @@
  *
  * It pets the AP watchdog (pet register 0xF9017004, the only address it writes) every 5 s for
  * 40 s, timed on the MPM sleep counter (0xFC4A3000, 32768 Hz, only read), then stops and waits.
- * BB10 left the watchdog barking 25 s after a pet, so the phone resets about 65 s after the
- * handoff's entry. Without the jump it would reset about 25 s after entry, as the first kernel
+ * BB10 left the watchdog barking 25 s after a pet; the last pet is at 35 s, so the phone resets
+ * about 60 s after the handoff's entry. Without the jump it would reset about 25 s after entry, as the first kernel
  * run did.
  *
  * The header has the zImage magic at +0x24, which the loader asks of the segment it enters,

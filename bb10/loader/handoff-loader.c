@@ -58,6 +58,9 @@
 #include <sys/neutrino.h>
 #include <sys/syspage.h>
 
+/* The loader may be built for a profile without the SCM buffer windows: loader-handoff.h checks
+ * every value it needs, and refuses TrustZone pets without the windows. */
+#define TIO_PARTIAL_PROFILE
 #include "../common/toolio.h"
 #include "loader-crit.h"
 #include "loader-handoff.h"
@@ -69,7 +72,16 @@
 _Static_assert(_NTO_TCTL_IO_PRIV == 1, "_NTO_TCTL_IO_PRIV");
 _Static_assert(_NTO_TCTL_RUNMASK == 4, "_NTO_TCTL_RUNMASK");
 
+#if defined(DEV_SOC_MSM8974)
+/* The clock is the MPM sleep counter: free-running at 32768 Hz, no enable or match register, in a
+ * page of its own; the AP watchdog's registers are in another (OWH_KPSS_BASE). Both read-only. */
+#define TMR_BASE DEV_MPM_BASE  /* devices/<device>/bb10/device-profile.h */
+#define MPM_COUNT 0x00u
+#define CLOCK_COUNT MPM_COUNT
+#else
 #define TMR_BASE DEV_KPSS_BASE /* KPSS timer block, CPU0 view: devices/<device>/bb10/device-profile.h */
+#define CLOCK_COUNT DGT_COUNT
+#endif
 #define GPT_MATCH 0x04u      /* msm-3.4 arch/arm/mach-msm/timer.c: GPT regbase = base + 0x04 */
 #define GPT_COUNT 0x08u
 #define GPT_ENABLE 0x0Cu
@@ -116,6 +128,9 @@ static uint64_t g_cps;                 /* syspage cycles_per_sec, in ClockCycles
 static struct crit_args g_args __attribute__((aligned(256)));
 static struct crit_args g_cal __attribute__((aligned(256)));
 static struct tio_map g_timer_map;
+#if defined(DEV_SOC_MSM8974)
+static struct tio_map g_wdt_map;       /* the AP watchdog page, read-only (the pet maps it writable) */
+#endif
 static uint32_t g_timer_va, g_timer_hz;
 static uint32_t g_timer_period;        /* ticks per wrap of a clear-on-match timer, 0 = free-running */
 static const char *g_timer_name = "none";
@@ -492,7 +507,11 @@ struct clockm {
     uint64_t ns;       /* clock_gettime(CLOCK_MONOTONIC) window, from one tick edge to another */
     uint64_t cc0, cc1; /* ClockCycles() at both ends */
     uint32_t loops;
+#if defined(DEV_SOC_MSM8974)
+    struct tacc mpm;
+#else
     struct tacc dgt, gpt;
+#endif
 };
 
 static uint32_t timer_reg(uint32_t offset)
@@ -504,6 +523,21 @@ static uint32_t timer_reg(uint32_t offset)
 #endif
 }
 
+/* The AP watchdog's registers (OWH_KPSS_WDT_*): in the timer block on the MSM8960, in a page of
+ * their own on the MSM8974. */
+#if defined(DEV_SOC_MSM8974)
+static uint32_t wdt_reg(uint32_t offset)
+{
+#ifdef LOADER_HOSTTEST
+    return shim_wdt_reg(offset);
+#else
+    return *(const volatile uint32_t *)(const volatile void *)(g_wdt_map.p + offset);
+#endif
+}
+#else
+#define wdt_reg timer_reg
+#endif
+
 /* Counts both timers against clock_gettime() for about `ms`. Read-only. The caller holds the
  * fault guard and has set the two periods. Ends after a bounded number of loops even when the
  * clock does not move (ns is then short and the caller sees it). */
@@ -514,6 +548,19 @@ static void measure_clocks(uint32_t ms, struct clockm *m)
 
     m->ns = 0;
     m->loops = 0;
+#if defined(DEV_SOC_MSM8974)
+    m->mpm.ticks = m->mpm.wraps = m->mpm.maxstep = 0;
+    m->cc0 = ClockCycles();
+    m->mpm.prev = timer_reg(MPM_COUNT);
+    while (m->loops < 8000000u) {
+        for (i = 0; i < 8; i++)
+            tacc_step(&m->mpm, timer_reg(MPM_COUNT));
+        m->loops++;
+        t = now_ns();
+        if (t - t0 >= want)
+            break;
+    }
+#else
     m->dgt.ticks = m->gpt.ticks = 0;
     m->dgt.wraps = m->gpt.wraps = m->dgt.maxstep = m->gpt.maxstep = 0;
     m->cc0 = ClockCycles();
@@ -529,6 +576,7 @@ static void measure_clocks(uint32_t ms, struct clockm *m)
         if (t - t0 >= want)
             break;
     }
+#endif
     m->cc1 = ClockCycles();
     m->ns = t - t0;
 }
@@ -554,12 +602,17 @@ static void print_clockm(const char *tag, const struct clockm *m)
         "delta=0x%08lx%08lx delta_us=%lu\n",
         tag, (unsigned long)clamp32(m->ns), (unsigned long)m->loops, HI32(m->cc0), LO32(m->cc0),
         HI32(m->cc1), LO32(m->cc1), HI32(delta), LO32(delta), (unsigned long)cyc_us(delta));
+#if defined(DEV_SOC_MSM8974)
+    out("LOADER %s MPM ticks=%lu wraps=%lu maxstep=%lu hz=%lu\n", tag, (unsigned long)clamp32(m->mpm.ticks),
+        (unsigned long)m->mpm.wraps, (unsigned long)m->mpm.maxstep, (unsigned long)rate_hz(m->mpm.ticks, m->ns));
+#else
     out("LOADER %s DGT ticks=%lu wraps=%lu maxstep=%lu hz=%lu | GPT ticks=%lu wraps=%lu maxstep=%lu "
         "hz=%lu\n",
         tag, (unsigned long)clamp32(m->dgt.ticks), (unsigned long)m->dgt.wraps,
         (unsigned long)m->dgt.maxstep, (unsigned long)rate_hz(m->dgt.ticks, m->ns),
         (unsigned long)clamp32(m->gpt.ticks), (unsigned long)m->gpt.wraps,
         (unsigned long)m->gpt.maxstep, (unsigned long)rate_hz(m->gpt.ticks, m->ns));
+#endif
 }
 
 struct timer_probe {
@@ -579,7 +632,11 @@ static void judge_timer(struct timer_probe *t, const struct tacc *a, const struc
     t->hz = rate_hz(a->ticks + b->ticks, ns_a + ns_b);
     t->wraps = a->wraps + b->wraps;
     t->maxstep = a->maxstep > b->maxstep ? a->maxstep : b->maxstep;
+#if defined(DEV_SOC_MSM8974)
+    t->stable = 1; /* the MPM counter has no enable or match register */
+#else
     t->stable = timer_reg(t->enable) == t->en_value && timer_reg(t->match) == t->match_value;
+#endif
     t->usable = 0;
     if (!(t->en_value & TIMER_EN))
         t->why = "not enabled";
@@ -612,8 +669,13 @@ static void probe_begin(struct timer_probe *t)
 {
     uint32_t previous, value, i;
 
+#if defined(DEV_SOC_MSM8974)
+    t->en_value = TIMER_EN; /* always counting, never cleared: free-running */
+    t->match_value = 0;
+#else
     t->en_value = timer_reg(t->enable);
     t->match_value = timer_reg(t->match);
+#endif
     t->period = (t->en_value & TIMER_CLR_ON_MATCH) ? t->match_value : 0;
     t->backsteps = 0;
     previous = timer_reg(t->count);
@@ -625,13 +687,18 @@ static void probe_begin(struct timer_probe *t)
     }
 }
 
-/* Maps the timer block read-only (before the thread is pinned). */
+/* Maps the timer block read-only (before the thread is pinned); on the MSM8974 the clock page
+ * and the AP watchdog page. */
 static int timer_map(void)
 {
     int result = tio_map_ro(TMR_BASE, TIO_PAGE, &g_timer_map);
 
     if (result != 0)
         out("LOADER timer map failed (%s, rc %d)\n", tio_map_verdict(result), tio_map_rc(result));
+#if defined(DEV_SOC_MSM8974)
+    if (result == 0 && (result = tio_map_ro(OWH_KPSS_BASE, TIO_PAGE, &g_wdt_map)) != 0)
+        out("LOADER watchdog page map failed (%s, rc %d)\n", tio_map_verdict(result), tio_map_rc(result));
+#endif
     return result;
 }
 
@@ -641,6 +708,35 @@ static int timer_map(void)
  * DGT 27 MHz / (DGT_CLK_CTL + 1) = 6.75 MHz. */
 static int timer_pick(void)
 {
+#if defined(DEV_SOC_MSM8974)
+    struct timer_probe mpm = { .name = "MPM", .count = MPM_COUNT, .nominal = 32768 };
+    static struct clockm a, b;
+    const struct timer_probe *chosen = NULL;
+    volatile int ok = 0;
+
+    if (TIO_GUARD()) {
+        out("LOADER timer block pa=0x%08lx (MPM sleep counter) watchdog pa=0x%08lx\n",
+            (unsigned long)TMR_BASE, (unsigned long)OWH_KPSS_BASE);
+        probe_begin(&mpm);
+        measure_clocks(50, &a);
+        measure_clocks(50, &b);
+        print_clockm("clock a", &a);
+        print_clockm("clock b", &b);
+        judge_timer(&mpm, &a.mpm, &b.mpm, a.ns, b.ns);
+        ok = 1;
+        TIO_UNGUARD();
+    } else {
+        tio_report_fault();
+    }
+    if (!ok)
+        return -1;
+    if (a.ns < 40000000ull || b.ns < 40000000ull)
+        out("LOADER timer WARNING clock_gettime(CLOCK_MONOTONIC) did not cover the 50 ms windows\n");
+    if (g_notimer)
+        out("LOADER timer --notimer: wait loops use the iteration cap only\n");
+    else if (mpm.usable)
+        chosen = &mpm;
+#else
     struct timer_probe dgt = { .name = "DGT", .count = DGT_COUNT, .enable = DGT_ENABLE,
                                .match = DGT_MATCH };
     struct timer_probe gpt = { .name = "GPT", .count = GPT_COUNT, .enable = GPT_ENABLE,
@@ -682,6 +778,7 @@ static int timer_pick(void)
         chosen = &dgt;
     else if (gpt.usable)
         chosen = &gpt;
+#endif
     if (chosen) {
         g_timer_va = (uint32_t)(uintptr_t)(g_timer_map.p + chosen->count);
         g_timer_hz = chosen->hz;
@@ -2389,6 +2486,18 @@ static int cmd_handoff(const char *path, uint32_t pmem_base, uint32_t park_base,
     volatile int guarded = 0;
     int rc, bad, sync_rc, rt_filled, seg_fd = -1;
 
+#if DEV_CPUS != 2
+    /* The masked sections park exactly one other core (CPU1). With more cores the others would
+     * keep running QNX while CPU0 switches its tables and turns its MMU off, so only --check
+     * (nothing masked) runs until they park all of them. The test reads the system page, not
+     * DEV_CPUS: a constant would let the compiler drop the masked path the build checks look at. */
+    if (!check_only && _syspage_ptr->num_cpu > 2) {
+        out("LOADER handoff num_cpu=%u: the loader parks only CPU1 so far, so only --check runs\n",
+            (unsigned)_syspage_ptr->num_cpu);
+        return tio_end(3, "REFUSED-CORES");
+    }
+#endif
+
     /* 1. the blob */
     if (blob_read(path, &file_len, &total_len, &seg_fd) != 0)
         return tio_end(2, "BLOB-READ-FAILED");
@@ -2734,10 +2843,10 @@ static int cmd_handoff(const char *path, uint32_t pmem_base, uint32_t park_base,
     if (!park_read(park, &pw))
         return tio_end(2, "CHANNEL-READ-FAILED");
     if (TIO_GUARD()) {
-        wdt[0] = timer_reg(OWH_KPSS_WDT_EN);
-        wdt[1] = timer_reg(OWH_KPSS_WDT_STS);
-        wdt[2] = timer_reg(OWH_KPSS_WDT_BARK);
-        wdt[3] = timer_reg(OWH_KPSS_WDT_BITE);
+        wdt[0] = wdt_reg(OWH_KPSS_WDT_EN);
+        wdt[1] = wdt_reg(OWH_KPSS_WDT_STS);
+        wdt[2] = wdt_reg(OWH_KPSS_WDT_BARK);
+        wdt[3] = wdt_reg(OWH_KPSS_WDT_BITE);
         if (words) {
             out("LOADER handoff word page before: w0=0x%08lx id=0x%08lx seq=%lu last=0x%08lx loader "
                 "c0=0x%08lx c3=0x%08lx c8=0x%08lx cb=0x%08lx cc=0x%08lx cd=0x%08lx d0=0x%08lx\n",
@@ -3016,7 +3125,7 @@ static int cmd_handoff(const char *path, uint32_t pmem_base, uint32_t park_base,
         return tio_end(3, "REFUSED-TABLE-UNSTABLE");
     }
     if (rt[6] == 0)
-        rt[6] = timer_reg(DGT_COUNT); /* a read of the mapped timer block, not a system call */
+        rt[6] = timer_reg(CLOCK_COUNT); /* a read of the mapped timer block, not a system call */
     if (kpss)
         wdt_pet(kpss);
     ow_stage(words, OWS_LAST_C);
@@ -3220,11 +3329,15 @@ static void *info_thread(void *arg)
      * free. */
     if (g_timer_map.p != NULL && !slot->cancel) {
         if (TIO_GUARD()) {
+#if defined(DEV_SOC_MSM8974)
+            slot->clocks.mpm.period = 0;
+#else
             uint32_t enable = timer_reg(DGT_ENABLE);
 
             slot->clocks.dgt.period = (enable & TIMER_CLR_ON_MATCH) ? timer_reg(DGT_MATCH) : 0;
             enable = timer_reg(GPT_ENABLE);
             slot->clocks.gpt.period = (enable & TIMER_CLR_ON_MATCH) ? timer_reg(GPT_MATCH) : 0;
+#endif
             measure_clocks(INFO_CLOCK_MS, &slot->clocks);
             TIO_UNGUARD();
             slot->measured = 1;

@@ -83,7 +83,17 @@ variable in brackets):
   it; when absent, that check is skipped with a notice.
 
 Output: `out/handoff-loader` and `out/handoff-loader.sha256`. Intermediates, listings and the summary of the static checks
-(`handoff-loader.checks.txt`) go to `out/work/` (`BB2DROID_LOADER_WORK`).
+(`handoff-loader.checks.txt`) go to `out/work/` (`BB2DROID_LOADER_WORK`). With `DEVICE=<name>` for another
+device than the Classic, the same under `out/<name>/`.
+
+The device profile decides the SoC. On the MSM8960 (the Classic) the loader's clock and the AP
+watchdog are one KPSS block. On the MSM8974 (`DEVICE=passport`) the clock is the MPM sleep
+counter, a free-running 32768 Hz count in a page the loader only reads, and the watchdog has a
+page of its own (pet at `+0x04`). The build checks use the profile's watchdog page and register
+offset. A profile without SCM buffer windows (the Passport's, so far) builds a loader that
+refuses every blob with TrustZone pets. On a phone with more than two cores `handoff` parks only
+CPU1 so far, so everything but `handoff --check` is refused there (`REFUSED-CORES`); the other
+commands return to QNX and run as on the Classic.
 
 The executable is linked with the project's own start-up code ([`bb10/common`](../common/README.md)), and the build fails if its link map shows anything taken from the BB10 SDK other than the reference to `libc.so.3`.
 
@@ -113,6 +123,9 @@ BB2DROID_EMU_PYTHON=<python with the unicorn package> bb10/loader/hosttest/run.s
    which kernel and configuration it takes by default, an explicit choice, and that it stops on a
    command line the kernel has no code for. It needs only `bb10/payload/out/payload.bin` and Python 3,
    and can be run on its own.
+6. `check-msm8974.c` and `flow-msm8974.sh` — the checks of `loader-handoff.h` with the Passport's profile
+   and a blob built for it, and `handoff-loader.c` against the shim with the Passport's clock and watchdog
+   pages. They need `bb10/payload/out/passport/payload.bin` (`DEVICE=passport bb10/payload/build.sh`).
 
 The tests need a C compiler, Python 3 and Unicorn (tested with 2.1.4). They say nothing about QNX
 or the phone. A copy of the output goes to `out/work/hosttest-output.txt`.

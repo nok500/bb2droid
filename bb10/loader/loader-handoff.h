@@ -18,9 +18,27 @@
 /* The device profile: devices/<device>/bb10, put on the include path by the build (DEVICE). */
 #include "device-profile.h"
 
-/* The handoff needs every value of the profile: an incomplete one stops the build. */
-#if !defined(DEV_PROFILE_COMPLETE) || DEV_PROFILE_COMPLETE != 1
-#error "the device profile is not complete; the loader needs all of it (devices/<device>/README.md)"
+/* The values the loader needs. The SCM buffer windows may be missing from a profile that is not
+ * complete (DEV_PROFILE_COMPLETE 0): a blob with TrustZone pets is then refused
+ * (ow_sysram_window). Everything else must be there. */
+#if !defined(DEV_PROFILE_COMPLETE) || (DEV_PROFILE_COMPLETE != 1 && DEV_PROFILE_COMPLETE != 0)
+#error "the device profile does not say whether it is complete (DEV_PROFILE_COMPLETE)"
+#endif
+#if DEV_PROFILE_COMPLETE == 1 && !defined(DEV_SCM_WINDOWS)
+#error "a complete device profile has the SCM buffer windows (DEV_SCM_WINDOWS)"
+#endif
+#if !defined(DEV_RAM_LO) || !defined(DEV_RAM_LAST) || !defined(DEV_HARD_DENY) || !defined(DEV_BLOB_FLOOR) ||   \
+    !defined(DEV_PMEM_BASE) || !defined(DEV_PMEM_TAIL_FIRST) || !defined(DEV_PMEM_TAIL_LAST) || !defined(DEV_CPUS)
+#error "the device profile lacks a memory value or DEV_CPUS the loader needs (devices/<device>/README.md)"
+#endif
+#if defined(DEV_SOC_MSM8960) == defined(DEV_SOC_MSM8974)
+#error "the device profile must name one SoC the loader knows (DEV_SOC_MSM8960, DEV_SOC_MSM8974)"
+#endif
+#if defined(DEV_SOC_MSM8960) && !defined(DEV_KPSS_BASE)
+#error "an MSM8960 profile needs the KPSS timer block (DEV_KPSS_BASE)"
+#endif
+#if defined(DEV_SOC_MSM8974) && (!defined(DEV_WDT_BASE) || !defined(DEV_MPM_BASE))
+#error "an MSM8974 profile needs the AP watchdog page and the MPM counter page (DEV_WDT_BASE, DEV_MPM_BASE)"
 #endif
 
 #define OWH_MAGIC0 0x48443242u
@@ -76,12 +94,24 @@
 #define OWH_LOG_MIN 256u
 #define OWH_MEM_MAX 0x40000u
 #define OWH_BUNDLE_MAX 0x00C00000u  /* blob + segment bytes: they must fit one 16 MiB buffer with the table */
+/* The page header word +0x24 may name (the payload's H_KPSS_BASE) and the AP watchdog registers in
+ * it: on the MSM8960 the KPSS timer block, on the MSM8974 the watchdog's own page
+ * (msm_watchdog_v2 layout, as read on a Passport). */
+#if defined(DEV_SOC_MSM8974)
+#define OWH_KPSS_BASE DEV_WDT_BASE /* devices/<device>/bb10/device-profile.h */
+#define OWH_KPSS_WDT_RST 0x04u
+#define OWH_KPSS_WDT_EN 0x08u
+#define OWH_KPSS_WDT_STS 0x0Cu
+#define OWH_KPSS_WDT_BARK 0x10u
+#define OWH_KPSS_WDT_BITE 0x14u
+#else
 #define OWH_KPSS_BASE DEV_KPSS_BASE /* devices/<device>/bb10/device-profile.h */
 #define OWH_KPSS_WDT_RST 0x38u
 #define OWH_KPSS_WDT_EN 0x40u
 #define OWH_KPSS_WDT_STS 0x44u
 #define OWH_KPSS_WDT_BARK 0x4Cu
 #define OWH_KPSS_WDT_BITE 0x5Cu
+#endif
 #define OWH_BLOB_FLOOR DEV_BLOB_FLOOR /* lowest address of the blob (end of the second deny range + 1) */
 
 /* preservedmem (bb10/preserved-memory): the region, its table of contents and the free tail in which
@@ -767,12 +797,21 @@ static inline uint32_t ow_tz_pets(const unsigned char *b)
 /* [lo, last] lies inside one of the three QNX sysram ranges in which the stock SCM buffer can be. */
 static inline int ow_sysram_window(uint32_t lo, uint32_t last)
 {
+#if defined(DEV_SCM_WINDOWS)
     static const uint32_t window[3][2] = DEV_SCM_WINDOWS;
     uint32_t i;
 
     for (i = 0; i < 3 && !(lo >= window[i][0] && last <= window[i][1]); i++)
         ;
     return last >= lo && i < 3;
+#else
+    /* Not measured for this device: no window, so every TrustZone pet is refused. The count is a
+     * volatile read the compiler cannot fold, so the TrustZone path stays in the binary as it is
+     * on a device with windows, and the build checks count the same call sites on both. */
+    static const volatile uint32_t windows = 0;
+
+    return last >= lo && windows != 0;
+#endif
 }
 
 /* 2.8 (1): what a blob with OWH_F_TZ_PET must say in addition to ow_check_header(). */

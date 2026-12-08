@@ -73,6 +73,14 @@ tabletest() {
         cc -std=c11 -O1 -Wall -Wextra -I devices/classic/bb10 -o bb10/loader/out/work/tabletest bb10/loader/hosttest/tabletest.c &&
         bb10/loader/out/work/tabletest
 }
+check_msm8974() { # the loader's checks with the Passport's profile and a blob built for it
+    mkdir -p bb10/loader/out/passport/work &&
+        DEVICE=passport python3 -I bb10/payload/make-payload.py build --preset hold --pmem-base 0xd15000 \
+            --ring-pa 0x9000 --run-id 0x12030001 -o bb10/loader/out/passport/work/hold.blob > /dev/null &&
+        cc -std=c11 -O1 -Wall -Wextra -Werror -I devices/passport/bb10 -o bb10/loader/out/passport/work/check-msm8974 \
+            bb10/loader/hosttest/check-msm8974.c &&
+        bb10/loader/out/passport/work/check-msm8974 bb10/loader/out/passport/work/hold.blob
+}
 zimage_hashes() {
     for config in q20_defconfig q20_android_defconfig-no-gpu-firmware; do
         echo "$config zImage sha256 $(shasum -a 256 "kernel/msm8960/out/$config/zImage" | awk '{print $1}')"
@@ -126,6 +134,8 @@ bb10-host)
     step "start-up code and link-map check host test" bb10/common/hosttest/run.sh
     step "loader table test" tabletest
     step "loader flow test" bb10/loader/hosttest/flow.sh
+    step "loader checks, MSM8974" check_msm8974
+    step "loader flow test, MSM8974" bb10/loader/hosttest/flow-msm8974.sh
     step "preserved-memory host test" bb10/preserved-memory/hosttest/build-and-run.sh
     step "physmem-read host test" bb10/physmem-read/hosttest/build-and-run.sh
     step "boot chooser app host test" sh bb10/boot-chooser-app/hosttest.sh

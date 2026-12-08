@@ -17,7 +17,8 @@
 #                            default local/stock/libc.so.3, the check is skipped with a notice if absent
 #   BB2DROID_BB10_IMAGE   docker image with the ARM binutils; default bb2droid-bb10-build
 #   BB2DROID_LOADER_WORK              folder for intermediates; default bb10/loader/out/work
-# Output: out/handoff-loader(.sha256); intermediates, listings and the check results in out/work/
+# Output: out/handoff-loader(.sha256); intermediates, listings and the check results in out/work/.
+# For another device than the Classic: out/<device>/ and out/<device>/work/.
 # (handoff-loader.checks.txt is the summary).
 set -euo pipefail
 [[ $# == 0 ]] || { echo "Usage: $0   (paths are built in; see the header for overrides)" >&2; exit 2; }
@@ -29,8 +30,11 @@ host=$(uname -s | tr '[:upper:]' '[:lower:]')-x86_64
 ndk=${BB2DROID_NDK_BIN:-$root/local/android-ndk-r23c/toolchains/llvm/prebuilt/$host/bin}
 image=${BB2DROID_BB10_IMAGE:-bb2droid-bb10-build}
 device_libc=${BB2DROID_STOCK_LIBC:-$root/local/stock/libc.so.3}
-work=${BB2DROID_LOADER_WORK:-$src/out/work}
-profile=$root/devices/${DEVICE:-classic}/bb10
+device=${DEVICE:-classic}
+out=$src/out
+[[ $device == classic ]] || out=$src/out/$device
+work=${BB2DROID_LOADER_WORK:-$out/work}
+profile=$root/devices/$device/bb10
 # Docker Desktop on macOS does not always put `docker` on a script's PATH.
 if ! command -v docker > /dev/null 2>&1; then
     [[ -x /Applications/Docker.app/Contents/Resources/bin/docker ]] ||
@@ -41,7 +45,7 @@ for path in "$qnx/usr/include/sys/neutrino.h" "$qnx/armle-v7/lib/libc.so.3" "$nd
     [[ -e $path ]] || { echo "missing: $path" >&2; exit 1; }
 done
 qnx=$(cd "$qnx" && pwd); ndk=$(cd "$ndk" && pwd)
-mkdir -p "$work" "$src/out"
+mkdir -p "$work" "$out"
 work=$(cd "$work" && pwd)
 
 # -mfloat-abi=soft: no VFP/NEON instruction may be generated (the code runs in SYS mode; lazy FPU
@@ -60,11 +64,11 @@ docker run --rm --network none --entrypoint /bin/sh -v "$work:/build" \
         -Map $name.map -o $name bb2droid-start.o bb2droid-start-libc.o $name.o loader-crit.o /sdk/libc.so.3
     arm-linux-gnueabi-objdump -d $name > $name.objdump-bfd.txt
     arm-linux-gnueabi-nm -n -S $name > $name.nm.txt"
-cp "$work/$name" "$src/out/$name"
-chmod 755 "$src/out/$name"
+cp "$work/$name" "$out/$name"
+chmod 755 "$out/$name"
 
-"$ndk/llvm-readelf" -h -l -d "$src/out/$name" > "$work/$name.readelf.txt"
-"$ndk/llvm-readelf" --dyn-syms "$src/out/$name" > "$work/$name.dynsyms.txt"
+"$ndk/llvm-readelf" -h -l -d "$out/$name" > "$work/$name.readelf.txt"
+"$ndk/llvm-readelf" --dyn-syms "$out/$name" > "$work/$name.dynsyms.txt"
 dis=$work/$name.objdump-bfd.txt
 checks=$work/$name.checks.txt
 awk '$7 == "UND" && $8 != "" { print $8 }' "$work/$name.dynsyms.txt" | sort > "$work/$name.imports.txt"
@@ -93,15 +97,29 @@ python3 -I "$root/bb10/common/check-no-sdk-code.py" "$work/$name.map" /sdk "$qnx
 [[ ${PIPESTATUS[0]} == 0 ]] || { echo "the link took something from the BB10 SDK (see above)" >&2; exit 1; }
 
 # The checks of static-checks.py read the bfd disassembly of the linked image: python3 does the address arithmetic.
-python3 -I "$src/static-checks.py" "$dis" "$work/$name.nm.txt" "$work" "$name" | tee -a "$checks"
+soc=msm8960
+grep -Eq '^#define DEV_SOC_MSM8974 1$' "$profile/device-profile.h" && soc=msm8974
+python3 -I "$src/static-checks.py" "$dis" "$work/$name.nm.txt" "$work" "$name" "$soc" | tee -a "$checks"
 [[ ${PIPESTATUS[0]} == 0 ]] || { echo "static checks failed (see $checks)" >&2; exit 1; }
+
+# The device constants of the checks below, from the profile: the high half of the AP watchdog's
+# page and of the preserved-memory tail (what map_rw_page's policy compares with), and the offset
+# of the watchdog's RST register (the one device store).
+hex_of() { grep -E "^#define $1 0x" "$profile/device-profile.h" | awk '{print $3}' | tr -d u; }
+if grep -Eq '^#define DEV_SOC_MSM8974 1$' "$profile/device-profile.h"; then
+    wdt_page=$(hex_of DEV_WDT_BASE) rst=4
+else
+    wdt_page=$(hex_of DEV_KPSS_BASE) rst=56
+fi
+tail_first=$(hex_of DEV_PMEM_TAIL_FIRST)
+wdt_high=$((wdt_page >> 16)) tail_high=$((tail_first >> 16))
 
 # Check "physical-mappings": every physical mapping. mmap64 has exactly four call sites:
 #   tio_map_ro      prot 0x900 (READ|NOCACHE)        arbitrary PA, read-only
 #   map_ro_cached   prot 0x100 (READ)                arbitrary PA, read-only
 #   alloc_anonymous flags 0x90002 (PRIVATE|PHYS|ANON) forced: the kernel chooses the memory
-#   map_rw_page     prot 0xB00 (READ|WRITE|NOCACHE)  handoff only: one page, and only the KPSS block
-#                   (0x0208A000) or a page of the preservedmem object (ow_rw_target_ok)
+#   map_rw_page     prot 0xB00 (READ|WRITE|NOCACHE)  handoff only: one page, and only the AP watchdog's page
+#                   (the KPSS block 0x0208A000 on the Classic) or a page of the preservedmem object (ow_rw_target_ok)
 calls() { grep -c "bl.*<$1@plt>" "$dis" || true; }
 sites() { grep -c "bl.*<$1>" "$dis" || true; }
 [[ $(calls mmap64) == 4 ]] || fail "check: physical-mappings: expected 4 mmap64 call sites, found $(calls mmap64)"
@@ -121,17 +139,17 @@ grep -Eq '#2816\b' "$work/$name.map_rw_page.txt" || fail "check: physical-mappin
 if grep -Eq '#(1024|1280|1536|1792|3072|3328|3584|3840)\b' "$work/$name.map_rw_page.txt"; then
     fail "check: physical-mappings: map_rw_page: an executable prot constant appears"
 fi
-grep -Eq 'movt.*#520\b' "$work/$name.map_rw_page.txt" && grep -Eq 'movt.*#49135\b' "$work/$name.map_rw_page.txt" ||
-    fail "check: physical-mappings: map_rw_page: the policy constants (KPSS 0x0208xxxx, preservedmem tail 0xBFEFxxxx) are not in its body"
+grep -Eq "movt.*#$wdt_high\b" "$work/$name.map_rw_page.txt" && grep -Eq "movt.*#$tail_high\b" "$work/$name.map_rw_page.txt" ||
+    fail "check: physical-mappings: map_rw_page: the policy constants (watchdog page $(printf 0x%04xxxxx $wdt_high), preservedmem tail $(printf 0x%04xxxxx $tail_high)) are not in its body"
 [[ $(sites map_rw_page) == 4 ]] || fail "check: physical-mappings: expected 4 calls of map_rw_page (word page, KPSS, kernel breadcrumb page, park page), found $(sites map_rw_page)"
 pass "check: physical-mappings: mmap64: 4 call sites (2 read-only physical mappers, 1 anonymous allocator, 1 policy-checked writable page mapper called four times)"
-# Check "device-register-write": the one device register write. wdt_pet is `mov r1, #1; str r1, [r0, #56]; bx lr` and
-# is called from one place.
-[[ $(grep -Ec '\bstr' "$work/$name.wdt_pet.txt") == 1 ]] && grep -Eq 'str.*\[r0, #56\]' "$work/$name.wdt_pet.txt" &&
+# Check "device-register-write": the one device register write. wdt_pet is `mov r1, #1; str r1, [r0, #RST]; bx lr`
+# (RST +0x38 in the KPSS block, +0x04 in the MSM8974's watchdog page) and is called from one place.
+[[ $(grep -Ec '\bstr' "$work/$name.wdt_pet.txt") == 1 ]] && grep -Eq "str.*\[r0, #$rst\]" "$work/$name.wdt_pet.txt" &&
     [[ $(grep -Ec '^ *[0-9a-f]+:' "$work/$name.wdt_pet.txt") -le 4 ]] ||
-    fail "check: device-register-write: wdt_pet is not a single store to [r0, #0x38]"
+    fail "check: device-register-write: wdt_pet is not a single store to [r0, #$rst]"
 [[ $(sites wdt_pet) == 1 ]] || fail "check: device-register-write: expected 1 call of wdt_pet, found $(sites wdt_pet)"
-pass "check: device-register-write: device register writes: one store (KPSS +0x38, the watchdog pet), one call site"
+pass "check: device-register-write: device register writes: one store (watchdog RST +$rst, the pet), one call site"
 # Check "other-process-read": the one look into another process. tz_counter_read opens /proc/<pid>/as
 # with flags 0 (O_RDONLY), seeks once, reads once (4 bytes) and closes; it calls nothing else, and
 # lseek64 is called from nowhere else. It is called from two places (the first look and the last look before ENTER).
@@ -157,4 +175,4 @@ if [[ -f $device_libc ]]; then
 else
     echo "NOTE check: stock-libc-imports skipped: no stock libc at $device_libc (set BB2DROID_STOCK_LIBC to check the imports against it)" | tee -a "$checks" >&2
 fi
-(cd "$src/out" && shasum -a 256 $name | tee $name.sha256 && cksum $name) | tee -a "$checks"
+(cd "$out" && shasum -a 256 $name | tee $name.sha256 && cksum $name) | tee -a "$checks"

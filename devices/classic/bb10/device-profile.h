@@ -26,6 +26,9 @@
  * predefined sets) are built only for a profile that says so. */
 #define DEV_SOC_MSM8960 1
 
+/* CPU cores: the loader parks every core but the one that runs the payload. */
+#define DEV_CPUS 2
+
 /* RAM, inclusive: the window every address a handoff blob writes must lie in (one bank of 2 GiB). */
 #define DEV_RAM_LO 0x80000000u
 #define DEV_RAM_LAST 0xFFFFFFFFu

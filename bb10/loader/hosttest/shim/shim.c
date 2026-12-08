@@ -88,7 +88,17 @@
 #include "../../loader-handoff.h"
 #include "../../loader-table.h"
 
+/* The clock page the loader maps read-only, and the AP watchdog's page (handoff maps it writable
+ * for the pet). One KPSS block on the MSM8960; the MPM counter page and the watchdog's own page on
+ * the MSM8974. */
+#if defined(DEV_SOC_MSM8974)
+#define TMR_PA DEV_MPM_BASE
+#define WDT_PA DEV_WDT_BASE
+static uint32_t wdt_page[0x1000 / 4] __attribute__((aligned(4096)));
+#else
 #define TMR_PA 0x0208A000u
+#define WDT_PA TMR_PA
+#endif
 #define PROC_PA 0x81CC8000u
 #define KERN_PA 0x80258000u
 #define L2_PA 0x81D00000u
@@ -175,7 +185,7 @@ static void report_pmem(void)
     for (i = 0xC0; i <= 0xDF; i++)
         if (pmem_page[i])
             printf(" %02x=%08x", i, pmem_page[i]);
-    printf(" kpss +0x38=%u\n", kpss_rw[0x38 / 4]);
+    printf(" kpss +0x%02x=%u\n", (unsigned)OWH_KPSS_WDT_RST, kpss_rw[OWH_KPSS_WDT_RST / 4]);
     printf("SHIM EXIT kernel breadcrumb page nonzero_words=%u\n", crumb_nonzero());
     printf("SHIM EXIT park page first_word=0x%08x magic=0x%08x state=0x%08x release=0x%08x looks=%u taken=0x%08x "
            "mode=%u cap=%u\n",
@@ -303,6 +313,30 @@ int shim_clock_gettime(int clock, struct timespec *t)
  * Device: DGT ENABLE 3, MATCH 0x2327e at 6.75 MHz; GPT ENABLE 3, MATCH 0x20 at 32768 Hz. */
 #define DGT_PERIOD 0x2327Eu
 #define GPT_PERIOD 0x20u
+#if defined(DEV_SOC_MSM8974)
+/* The MPM sleep counter: 32768 Hz from the host clock, free-running, at +0 of its page.
+ * BB2DROID_FAKE_TIMER=dead stops it. */
+uint32_t shim_timer_reg(uint32_t offset)
+{
+    const char *mode = fake("BB2DROID_FAKE_TIMER");
+    uint64_t ns = mode && strcmp(mode, "dead") == 0 ? 0 : now_ns();
+
+    return offset == 0 ? (uint32_t)(ns * 32768ull / 1000000000ull) : 0;
+}
+
+/* The AP watchdog as BB10 leaves it on a Passport: enabled, bark 25 s, bite 26 s. */
+uint32_t shim_wdt_reg(uint32_t offset)
+{
+    switch (offset) {
+    case 0x08: return 1;
+    case 0x0C: return 0x00001234u;
+    case 0x10: return 0xC8000u;
+    case 0x14: return 0xD0000u;
+    default: return 0;
+    }
+}
+
+#else
 uint32_t shim_timer_reg(uint32_t offset)
 {
     const char *mode = fake("BB2DROID_FAKE_TIMER");
@@ -331,6 +365,7 @@ uint32_t shim_timer_reg(uint32_t offset)
     default: return 0;
     }
 }
+#endif
 
 __attribute__((constructor)) static void shim_init(void)
 {
@@ -571,7 +606,7 @@ void *shim_mmap64(void *address, size_t length, int prot, int flags, int fd, off
     if (prot & PROT_WRITE) {
         /* Only what the policy of handoff allows may ever be asked for. */
         if (prot != (PROT_READ | PROT_WRITE | PROT_NOCACHE) || length != PAGE ||
-            (pa != TMR_PA && pa != pmem_object_pa && pa != pmem_object_pa + 0x1000u && pa != park_object_pa)) {
+            (pa != WDT_PA && pa != pmem_object_pa && pa != pmem_object_pa + 0x1000u && pa != park_object_pa)) {
             fprintf(stderr, "shim: writable physical mapping of pa=0x%08x requested\n", pa);
             abort();
         }
@@ -580,7 +615,7 @@ void *shim_mmap64(void *address, size_t length, int prot, int flags, int fd, off
             errno = EPERM;
             return MAP_FAILED;
         }
-        return pa == TMR_PA ? (void *)kpss_rw : pa == pmem_object_pa ? (void *)pmem_page :
+        return pa == WDT_PA ? (void *)kpss_rw : pa == pmem_object_pa ? (void *)pmem_page :
                pa == park_object_pa ? (void *)park_page : (void *)crumb_page;
     }
     if (prot & PROT_EXEC) {
@@ -597,6 +632,10 @@ void *shim_mmap64(void *address, size_t length, int prot, int flags, int fd, off
         return ring_page;
     if (pa == TMR_PA && length <= PAGE)
         return timer_page;
+#if defined(DEV_SOC_MSM8974)
+    if (pa == WDT_PA && length <= PAGE)
+        return wdt_page;
+#endif
     if (pa == PROC_PA && length <= sizeof(proc_l1))
         return proc_l1;
     if (pa == KERN_PA && length <= sizeof(kern_l1))
@@ -779,6 +818,10 @@ static unsigned char *arena_at(uint32_t pa, uint32_t length)
 
 static uint32_t timer_read(uint32_t timer_va)
 {
+#if defined(DEV_SOC_MSM8974)
+    if (timer_va == (uint32_t)(uintptr_t)&timer_page[0])
+        return shim_timer_reg(0);
+#endif
     if (timer_va == (uint32_t)(uintptr_t)&timer_page[0x28 / 4])
         return shim_timer_reg(0x28);
     if (timer_va == (uint32_t)(uintptr_t)&timer_page[0x08 / 4])
@@ -1458,7 +1501,7 @@ static int m_handoff(struct crit_args *a, int dry)
             stage_word(a, OWS_M_OFF);
             printf("SHIM JUMP pc=0x%08x cpu=%u sctlr=0x%08x cpsr=0x%08x t1=%s t0_cmd=%u wdt_rst_written=%u\n",
                    param[OWP_BLOB / 4], tl_cpu, SCTLR_VALUE & ~5u, tl_cpsr,
-                   a->t1_state == T1_PARKED ? "PARKED" : "?", (unsigned)a->t0_cmd, kpss_rw[0x38 / 4]);
+                   a->t1_state == T1_PARKED ? "PARKED" : "?", (unsigned)a->t0_cmd, kpss_rw[OWH_KPSS_WDT_RST / 4]);
             printf("SHIM JUMP cpu1 stub pa=0x%08x state=%s sctlr=0x%08x mpidr=0x%08x release=0x%08x mode=%s cap=%u "
                    "rehearsal_flag=%u\n",
                    param[OWP_PARK_PA / 4], park_page[OWK_STATE / 4] == OWK_PARKED ? "PARKED" : "?",

@@ -29,6 +29,8 @@ int shim_mlockall(int flags);
 
 /* The timer registers are computed when read (handoff-loader.c: timer_reg). */
 uint32_t shim_timer_reg(uint32_t offset);
+/* MSM8974: the AP watchdog's own page (handoff-loader.c: wdt_reg). */
+uint32_t shim_wdt_reg(uint32_t offset);
 /* clock_gettime() as QNX serves it: it moves once per system tick (976562 ns here). */
 #include <time.h>
 int shim_clock_gettime(int clock, struct timespec *t);

@@ -20,7 +20,10 @@ PUSH = 0xE92D4FF0  # push {r4-r11, lr}
 POP = 0xE8BD8FF0   # pop {r4-r11, pc}
 FUNCTIONS = ["irqoff", "rally_t1", "rally_t0", "cache", "flush", "ttbr", "mmucycle", "handoff_t1", "handoff"]
 SELF_BRANCH = 0xEAFFFFFE  # b .
-IMEM_HIGH = 0x2A03  # upper half of 0x2A03F000 (download-mode cookie): must not appear
+# Upper half of the IMEM page with the reset cause and download-mode cookie, per SoC: no constant
+# may name it. MSM8960 0x2A03F000, MSM8974 0xFE805000 (shared IMEM).
+IMEM_HIGHS = {"msm8960": 0x2A03, "msm8974": 0xFE80}
+IMEM_HIGH = IMEM_HIGHS["msm8960"]
 
 
 def classify(word):
@@ -67,7 +70,9 @@ def classify(word):
 
 
 def main():
+    global IMEM_HIGH
     dis_path, nm_path, work, name = sys.argv[1:5]
+    IMEM_HIGH = IMEM_HIGHS[sys.argv[5] if len(sys.argv) > 5 else "msm8960"]
     symbols, sizes = {}, {}
     for line in open(nm_path):
         parts = line.split()
@@ -289,10 +294,10 @@ def main():
         print("     vfp: %08x %s %s %s" % (row[0], where(row[0]), row[2], row[3]))
 
     # No IMEM constant: the IMEM download-mode cookie address is not materialised anywhere.
-    imem = [row for row in rows if (row[2] == ".word" and row[3].lower().startswith("0x2a03")) or
+    imem = [row for row in rows if (row[2] == ".word" and row[3].lower().startswith("0x%04x" % IMEM_HIGH)) or
             (row[1] is not None and row[2] != ".word" and (row[1] & 0x0FF00000) == 0x03400000 and
              (((row[1] >> 4) & 0xF000) | (row[1] & 0xFFF)) == IMEM_HIGH)]
-    check("check: no-imem-constant", not imem, "no 0x2A03xxxx constant (IMEM) in the image (%d)" % len(imem))
+    check("check: no-imem-constant", not imem, "no 0x%04Xxxxx constant (IMEM) in the image (%d)" % (IMEM_HIGH, len(imem)))
 
     # Information: reads of CP15 outside the masked code (allowed).
     reads = [row for row in rows if "mrc" in kinds_of(row) and not crit_begin <= row[0] < crit_end

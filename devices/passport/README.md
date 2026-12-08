@@ -3,9 +3,10 @@
 
 # BlackBerry Passport (not supported yet)
 
-The device folder for the BlackBerry Passport (SQW100 series). It holds no measured values yet:
-the three files in `bb10/` are the skeletons of [`devices/_template`](../_template/), and each
-stops the build with an error until it is filled in from a Passport. Nothing in
+The device folder for the BlackBerry Passport (SQW100 series, MSM8974AA). Its memory layout is
+measured (`hardware/memory-map.csv`, from `tools/ram-map`), and the memory values of the
+profile in `bb10/` come from it. The rest is not measured yet, so each file in `bb10/` still
+stops the build with an error that names what is missing. Nothing in
 `devices/classic/` holds for this phone. Read [docs/porting.md](../../docs/porting.md) first.
 
 ## How far this phone is from the Classic
@@ -16,12 +17,18 @@ stops the build with an error until it is filled in from a Passport. Nothing in
 | PMIC | PM8922, reached over SSBI | PM8941 and PM8841, reached over SPMI |
 | GPU | Adreno 225 | Adreno 330 |
 | Display | 720 × 720 | 1440 × 1440 |
-| RAM | 2 GiB, from `0x80000000` | 3 GiB, map not measured |
+| RAM | 2 GiB, from `0x80000000` | 3 GiB in two banks, `0x00000000`–`0x5FFFFFFF` and `0x80000000`–`0xDFFFFFFF` |
 
 What that means for the rest of the repository:
 
 - **Kernel.** `kernel/msm8960` cannot be used. The Passport needs a series of its own on an
   MSM8974 Linux 3.4 base, with a board that starts from the state BB10 leaves the hardware in.
+- **Memory.** RAM starts at address 0, and preserved memory, the stock log ring and the
+  reset_info page lie at the very bottom of it; the other processors' firmware, SMEM and
+  TrustZone follow below the BB10 boot image (`hardware/memory-map.csv`). So none of the
+  Classic's deny ranges holds. The loader also checks a blob's RAM window against the Classic's
+  `0x80000000`–`0xFFFFFFFF` in code (`ow_check_header` in `bb10/loader/loader-handoff.h`), not
+  through the profile; that must change before a Passport blob can pass.
 - **Handoff.** The idea carries over, but the loader parks exactly one other core, and the
   payload has the MSM8960 timer block address and register offsets built in
   (`bb10/payload/payload/payload.h`; the static checks expect them). The Passport has three
@@ -37,20 +44,25 @@ What that means for the rest of the repository:
   of the Classic's tree was modelled on MSM8974 trees. GPU, display, keyboard, touch and
   sensors are new work.
 
-## What to measure first
+## What is measured, and what comes next
 
 All read-only, from BB10 with a root shell. Keep the raw output on the computer, out of the
 repository: it describes one handset. Publish only the layout facts that hold for the model.
 
-1. **Firmware version**, for the header of every file in `bb10/`.
-2. **RAM map**: `tools/ram-map`. It reads only the QNX system page and uses no device profile,
-   so it is the one tool that runs on a Passport as it is. Its output gives TrustZone RAM, the
-   RAM ranges, and the reserved ranges that become `HARD_DENY` and `LINUX_BANKS`. Record the
-   model-level result in `hardware/memory-map.csv`, in the form of the Classic's.
-3. **Preserved memory**: the region the stock startup reserves (its `-p ...,preservedmem`
-   argument). `pmem-object` needs `DEV_PMEM_BASE` and `DEV_PMEM_SIZE` before it can be built for
-   this phone.
-4. **Stock processes**: which ones service the watchdogs, and under which names.
+1. **RAM map**: done, with `tools/ram-map`, which reads only the QNX system page and uses no
+   device profile. On the phone a program runs only from `/dev/shmem`, started as devuser
+   (`on -u devuser /dev/shmem/ram-map`); started there by root, even after `pathtrust`, it is
+   refused with "Operation not permitted". The result is `hardware/memory-map.csv`, and from it
+   TrustZone RAM, preserved memory, the stock log ring, the four deny ranges and the blob floor.
+2. **Firmware version**, for the header of every file in `bb10/`.
+3. **Preserved memory's free tail** (`DEV_PMEM_TAIL_*`, `PMEM_TAIL`), and whether its first page
+   is its table of contents, as on the Classic (the fourth deny range assumes so): from
+   `pmem-object list` and `toc`, which can be built for this phone once the profile no longer
+   stops the build for the values it does not use.
+4. **Stock processes**: which ones service the watchdogs, and under which names; the SCM buffer
+   windows (`DEV_SCM_WINDOWS`) belong to that study.
+5. **The memory banks given to Linux** (`LINUX_BANKS`) are a decision of the kernel series, not
+   a measurement: the free RAM is `0x11850200`–`0x5FFFFFFF` and the whole high bank.
 
 Do not run a tool built for the Classic on a Passport. `physmem-read`, `register-dump` and
 `pmem-object` read fixed Classic physical addresses, which on this SoC are other registers or no
@@ -60,8 +72,9 @@ device at all; such a read can hang or reset the phone.
 
 | File | State |
 |---|---|
-| `bb10/device-profile.h` | Skeleton; stops the build |
-| `bb10/payload-policy.py` | Skeleton; raises when loaded |
+| `hardware/memory-map.csv` | The BB10 RAM map, in the form of the Classic's; the `linux` column is not decided |
+| `bb10/device-profile.h` | Memory values filled in; the timer block, the preserved-memory tail and the SCM windows missing; stops the build |
+| `bb10/payload-policy.py` | The same memory values; the tail, the SCM windows and the Linux banks missing; raises when loaded |
 | `bb10/tzwdt-firmware-profile.h` | Skeleton; stops the build |
 
-`boot/`, `hardware/` and `android/` come later, in the order of the porting checklist.
+`boot/` and `android/` come later, in the order of the porting checklist.

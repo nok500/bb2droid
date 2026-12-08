@@ -102,9 +102,12 @@ repository: it describes one handset. Publish only the layout facts that hold fo
    - So a handoff on this phone pauses both PMIC watchdogs, `watchdog -d 6`, and checks that
      `0x857` and `0x86B` read with bit 7 clear; the AP watchdog stays on and the payload pets it.
      Read from the program only; nothing has been paused or written.
-   - Still to read on the phone: those registers as BB10 leaves them, with `physmem-read pmicwd`
-     (the Passport build sends only the stock SPMI read to `/dev/spmi`, and never reads a pet
-     register).
+   - On the phone (2026-12-08, `physmem-read pmicwd`, read-only, as root after `pathtrust`):
+     both watchdogs are on. PMIC: `0x857` = `0x80`, bark `0x854` = `0x64` (100 s), bite `0x855`
+     = `0x01` (1 s), reset type `0x856` = `0x0E`. AFP: `0x86B` = `0x80`, `0x1645` = `0x87`
+     (bark code 3 and bite code 1, as the program's times give, and bit 7 set), `0x1646` = 0;
+     its block (peripheral `0x16`) has type `0x02` and subtype `0x07`. Every read answered with
+     status 1, the number of bytes read, which is what the stock client takes for success.
    - `tools/pmic-wdpause` does the pause and the restore for the stage 3 handoffs (`off`:
      `-d 6`, then both enable bits must read 0, or both are switched back on; `on`: `-e 6`, then
      both must read 1). Tested on the computer only.

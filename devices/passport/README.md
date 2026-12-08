@@ -27,9 +27,8 @@ What that means for the rest of the repository:
 - **Memory.** RAM starts at address 0, and preserved memory, the stock log ring and the
   reset_info page lie at the very bottom of it; the other processors' firmware, SMEM and
   TrustZone follow below the BB10 boot image (`hardware/memory-map.csv`). So none of the
-  Classic's deny ranges holds. The loader also checks a blob's RAM window against the Classic's
-  `0x80000000`–`0xFFFFFFFF` in code (`ow_check_header` in `bb10/loader/loader-handoff.h`), not
-  through the profile; that must change before a Passport blob can pass.
+  Classic's deny ranges holds. The loader checks a blob's RAM window against the profile's
+  `DEV_RAM_LO` and `DEV_RAM_LAST` (`0x00000000`–`0xDFFFFFFF` here).
 - **Handoff.** The idea carries over, but the loader parks exactly one other core, and the
   payload has the MSM8960 timer block address and register offsets built in
   (`bb10/payload/payload/payload.h`; the static checks expect them). The Passport has three

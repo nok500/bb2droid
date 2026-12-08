@@ -271,7 +271,7 @@ static inline enum ow_err ow_check_header(const unsigned char *b, uint32_t len)
     for (i = 0; i < 8; i++)
         if (ow_le32(b + OWH_O_DENY + 4 * i) != fixed[i])
             return OW_E_DENY;
-    if (ow_le32(b + OWH_O_RAM_LO) != 0x80000000u || ow_le32(b + OWH_O_RAM_LAST) != 0xFFFFFFFFu)
+    if (ow_le32(b + OWH_O_RAM_LO) != DEV_RAM_LO || ow_le32(b + OWH_O_RAM_LAST) != DEV_RAM_LAST)
         return OW_E_RAM;
     if (ow_le32(b + OWH_O_KPSS_BASE) != 0 && ow_le32(b + OWH_O_KPSS_BASE) != OWH_KPSS_BASE)
         return OW_E_KPSS;

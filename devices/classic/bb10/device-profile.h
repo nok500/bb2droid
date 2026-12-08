@@ -26,6 +26,10 @@
  * predefined sets) are built only for a profile that says so. */
 #define DEV_SOC_MSM8960 1
 
+/* RAM, inclusive: the window every address a handoff blob writes must lie in (one bank of 2 GiB). */
+#define DEV_RAM_LO 0x80000000u
+#define DEV_RAM_LAST 0xFFFFFFFFu
+
 /* TrustZone RAM (asinfo "tz"). A non-secure read of it may raise an external abort. */
 #define DEV_TZ_RAM_FIRST 0x8F700000u
 #define DEV_TZ_RAM_LAST 0x8F7FFFFFu

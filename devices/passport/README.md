@@ -207,6 +207,15 @@ repository: it describes one handset. Publish only the layout facts that hold fo
    or the PMIC's own handling). For now a handoff has 72 s, counted from entry, before the
    phone switches off; stopping the timer needs a PMIC write (`0x1645` bit 7 behind
    `0x16D0`), which no tool here makes.
+   Neither stock program nor the Linux driver stops that timer. The stock program's only write
+   to `0x1645` (in its configure step, at start-up) always sets bit 7, and `-d`/`-e` touch only
+   `0x86B`. The BBAndroids kernel's `qpnp-charger.c` names the block (`SMBB_MISC_SUBTYPE` 0x07)
+   but defines nothing at `+0x44`/`+0x45` and never pets or stops the timer; its own boot chain
+   presumably leaves it off, as BB10's does not. So a kernel started by the handoff would be
+   switched off 72 to 122 s after entry too, unless something clears `0x1645` bit 7 (behind
+   `0x16D0` = `0xA5`, the stock program's own sequence) or pets it. That is a PMIC write this
+   project has not made so far; it is the owner's decision. BB10's start-up configure writes
+   `0x87` again, so a reboot restores it.
 10. **The memory banks given to Linux** (`LINUX_BANKS`): decided, not measured. The first
    kernels get the high bank, `0x80000000`–`0xDFFFFFFF` (see "Decisions").
 

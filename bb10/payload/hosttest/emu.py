@@ -113,6 +113,10 @@ def edit(blob, fields=None, raw=None, fix=True):
 
 
 class Machine:
+    """The Classic: the KPSS block at KPSS, the trap pages of TRAPS, the trace at WORDS and LOG.
+    A machine for another SoC (emu-msm8974.py) replaces the class values and the device methods."""
+    traps = TRAPS                       # (address, size, name): pages that must stay unchanged
+    words_at, log_at = WORDS, (LOG, LOG_LEN)
     deepest_stack = 0                   # over all machines: bytes of stack the payload used
     stack_top = 0                       # the template's H_MEM_SIZE (one test edits the header's copy)
     table_size = 0                      # the template's token table (version 2), 0 for version 1
@@ -163,9 +167,8 @@ class Machine:
                 uc.hook_add(UC_HOOK_MEM_READ, lambda uc, access, address, size, value, user:
                             uc.mem_write(scm + 0xC, struct.pack("<I", 0x0003F802)), begin=scm + 0xC, end=scm + 0xF)
         uc.hook_add(UC_HOOK_INTR, self.on_intr)
-        self.map(KPSS, 0x1000)
         self.snap = {}
-        for address, size, name in TRAPS:
+        for address, size, name in self.traps:
             self.map(address, size, fill=0x5A)
             self.snap[name] = (address, bytes(uc.mem_read(address, size)))
         self.allow = []                 # (first, last, name)
@@ -200,7 +203,7 @@ class Machine:
         uc.reg_write(UC_ARM_REG_SP, 0x00000BAD)
         uc.reg_write(UC_ARM_REG_LR, 0x00000BAD)
         uc.hook_add(UC_HOOK_MEM_WRITE, self.on_write)
-        uc.hook_add(UC_HOOK_MEM_READ, self.on_kpss_read, begin=KPSS, end=KPSS + 0xFFF)
+        self.add_devices()
         uc.hook_add(UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED | UC_HOOK_MEM_FETCH_UNMAPPED, self.on_unmapped)
         # every `b .` / `bne .` of the code is a place the payload may stop for good
         self.spin = None
@@ -233,6 +236,10 @@ class Machine:
         return self.t / MS
 
     # ---- the KPSS model
+    def add_devices(self):
+        self.map(KPSS, 0x1000)
+        self.uc.hook_add(UC_HOOK_MEM_READ, self.on_kpss_read, begin=KPSS, end=KPSS + 0xFFF)
+
     def set_regs(self):
         regs = {D["KPSS_DGT_MATCH"]: self.match, D["KPSS_DGT_EN"]: self.dgt_en, D["KPSS_WDT_EN"]: 0,   # EN reads 0 on the device
                 D["KPSS_WDT_STS"]: 0x00012345, D["KPSS_WDT_BARK"]: self.bark, D["KPSS_WDT_BITE"]: self.bite,
@@ -349,25 +356,7 @@ class Machine:
             else:
                 self.violations.append("write into the blob's own image at +0x%x" % (address - base))
             return
-        if KPSS <= address < KPSS + 0x1000:
-            offset = address - KPSS
-            self.wdt_writes.append((offset, value, self.now_ms()))
-            if size != 4:
-                self.violations.append("KPSS write of size %d" % size)
-            if offset == D["KPSS_WDT_RST"] and value == 1:
-                self.last_pet, self.barked = self.t, False
-                self.pets.append(self.now_ms())
-            elif offset == D["KPSS_WDT_EN"] and value in (0, 1):
-                self.wdt_on = bool(value)
-                self.last_pet = self.t
-            elif offset == D["KPSS_WDT_BARK"]:
-                self.bark = value
-            elif offset == D["KPSS_WDT_BITE"]:
-                self.bite = value
-            elif offset == D["KPSS_UNK00"] and value == 0x10:
-                pass
-            else:
-                self.violations.append("KPSS write +0x%x <- 0x%x" % (offset, value))
+        if self.device_write(address, size, value):
             return
         if self.ring is not None and self.ring <= address < self.ring + 0x4000:
             offset = address - self.ring
@@ -390,6 +379,30 @@ class Machine:
                     uc.emu_stop()
                 return
         self.violations.append("write to 0x%08x size %d (not allowed in this test)" % (address, size))
+
+    def device_write(self, address, size, value):
+        """A write to a device page: modelled and checked here (True), or not one (False)."""
+        if not KPSS <= address < KPSS + 0x1000:
+            return False
+        offset = address - KPSS
+        self.wdt_writes.append((offset, value, self.now_ms()))
+        if size != 4:
+            self.violations.append("KPSS write of size %d" % size)
+        if offset == D["KPSS_WDT_RST"] and value == 1:
+            self.last_pet, self.barked = self.t, False
+            self.pets.append(self.now_ms())
+        elif offset == D["KPSS_WDT_EN"] and value in (0, 1):
+            self.wdt_on = bool(value)
+            self.last_pet = self.t
+        elif offset == D["KPSS_WDT_BARK"]:
+            self.bark = value
+        elif offset == D["KPSS_WDT_BITE"]:
+            self.bite = value
+        elif offset == D["KPSS_UNK00"] and value == 0x10:
+            pass
+        else:
+            self.violations.append("KPSS write +0x%x <- 0x%x" % (offset, value))
+        return True
 
     def on_unmapped(self, uc, access, address, size, value, user):
         self.violations.append("unmapped access at 0x%08x (pc 0x%08x)" % (address, uc.reg_read(UC_ARM_REG_PC)))
@@ -423,8 +436,8 @@ class Machine:
         return self
 
     # ---- reading the results
-    def word(self, index, page=WORDS):
-        return self.r32(page + 4 * index)
+    def word(self, index, page=None):
+        return self.r32((self.words_at if page is None else page) + 4 * index)
 
     def aux(self, name):
         return self.word(D[name])
@@ -433,11 +446,12 @@ class Machine:
         count = self.word(D["W_NREC"])
         out = []
         for i in range(min(count, D["NREC"])):
-            code, seq, ms, value = struct.unpack("<IIII", self.uc.mem_read(WORDS + 4 * (D["REC_BASE"] + 4 * i), 16))
+            code, seq, ms, value = struct.unpack("<IIII", self.uc.mem_read(self.words_at + 4 * (D["REC_BASE"] + 4 * i), 16))
             out.append((STAGE.get(code & 0xFF, hex(code)) if code >> 8 == D["PAYLOAD_CODE"] >> 8 else hex(code), seq, ms, value))
         return sorted(out, key=lambda record: record[1])
 
-    def log(self, address=LOG, length=LOG_LEN):
+    def log(self, address=None, length=None):
+        address, length = (self.log_at[0] if address is None else address), (self.log_at[1] if length is None else length)
         data = bytes(self.uc.mem_read(address, length))
         return data[:data.index(b"\0")].decode("ascii", "replace") if b"\0" in data else data.decode("ascii", "replace")
 

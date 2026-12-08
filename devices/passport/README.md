@@ -29,12 +29,11 @@ What that means for the rest of the repository:
   TrustZone follow below the BB10 boot image (`hardware/memory-map.csv`). So none of the
   Classic's deny ranges holds. The loader checks a blob's RAM window against the profile's
   `DEV_RAM_LO` and `DEV_RAM_LAST` (`0x00000000`–`0xDFFFFFFF` here).
-- **Handoff.** The idea carries over, but the loader parks exactly one other core, and the
-  payload has the MSM8960 timer block address and register offsets built in
-  (`bb10/payload/payload/payload.h`; the static checks expect them). The Passport has three
-  other cores, and public MSM8974 kernel sources put its watchdog in a block of its own, with a
-  different register layout. Both must become device values before a Passport payload can be
-  built.
+- **Handoff.** The idea carries over. The payload has an MSM8974 build (`DEVICE=passport
+  bb10/payload/build.sh`): it pets the AP watchdog page at `0xF9017000` and counts time on the
+  MPM sleep counter, and `hosttest/emu-msm8974.py` runs it under emulation. The loader still
+  parks exactly one other core and knows only the MSM8960 timer block; the Passport has three
+  other cores.
 - **PMIC watchdog.** `physmem-read ssbi` and `pmicwd`, and the kernel's PMIC watchdog driver,
   talk to the PM8922 over SSBI. The Passport needs an SPMI version of both.
 - **TrustZone watchdog.** Not studied. Whether the Passport firmware has one of the same design,
@@ -96,7 +95,7 @@ the phone. Build with `DEVICE=passport`, which allows only what the profile supp
 |---|---|
 | `hardware/memory-map.csv` | The BB10 RAM map, in the form of the Classic's; the `linux` column marks the high bank (bank 1) |
 | `bb10/device-profile.h` | Memory values filled in; the timer block and the SCM windows missing; marked incomplete, so only `pmem-object` builds |
-| `bb10/payload-policy.py` | The same memory values and the Linux bank; the SCM windows missing; raises when loaded |
+| `bb10/payload-policy.py` | The same memory values and the Linux bank; no SCM windows yet, so `make-payload.py` refuses TrustZone pets |
 | `bb10/tzwdt-firmware-profile.h` | Skeleton; stops the build |
 
 `boot/` and `android/` come later, in the order of the porting checklist.

@@ -42,6 +42,18 @@ Rules enforced (a refusal exits with status 2 and writes no file):
     window this tool writes into the header, and the window must be a page-aligned part of one
     QNX sysram range below the Linux banks (0x81CC5000..0x86432FFF, 0x8EC00000..0x8F6FFFFF,
     0x8F800000..0x8FAFFFFF): never SMEM, boot data, the QNX image, modem, LPASS, TZ or EFS RAM
+
+The addresses above are the Classic's (MSM8960). The device profile (DEVICE, default classic)
+gives every memory range, and its DEV_SOC_* line the SoC. On an MSM8974 (the Passport):
+  - device registers: H_KPSS_BASE = 0xF9017000 (the AP watchdog page) or 0; the payload's clock is
+    the MPM sleep counter, 33 ticks per millisecond, and the timer period is always 0 (the
+    counter wraps at 2^32)
+  - no watchdog reprogramming (hold-quick, --bite-ms, --jump-bite-s, the fallback): the stock
+    sequence of that SoC is not known, so the payload only pets
+  - a hold period above 20 s is refused when pets are on (the stock bark is 25 s)
+  - the templates are out/<device>/payload.bin and payload-tz.bin, and a template built for the
+    other SoC is refused
+  - no TrustZone pet while the profile has no SCM buffer windows
 """
 import argparse
 import hashlib
@@ -51,12 +63,13 @@ import struct
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_TEMPLATE = os.path.join(HERE, "out", "payload.bin")        # version 1: hold, hold-quick, hold-long, kernel
-TZ_TEMPLATE = os.path.join(HERE, "out", "payload-tz.bin")          # version 2: hold-tzpet, hold-tzpet-long
-HEADER = os.path.join(HERE, "payload", "payload.h")
-
 # The memory policy of the device: devices/$DEVICE/bb10/payload-policy.py (DEVICE defaults to classic).
-PROFILE_DIR = os.path.join(os.path.dirname(os.path.dirname(HERE)), "devices", os.environ.get("DEVICE", "classic"), "bb10")
+DEVICE = os.environ.get("DEVICE", "classic")
+PROFILE_DIR = os.path.join(os.path.dirname(os.path.dirname(HERE)), "devices", DEVICE, "bb10")
+OUT = os.path.join(HERE, "out") if DEVICE == "classic" else os.path.join(HERE, "out", DEVICE)   # as build.sh writes them
+DEFAULT_TEMPLATE = os.path.join(OUT, "payload.bin")        # version 1: hold, hold-quick, hold-long, kernel
+TZ_TEMPLATE = os.path.join(OUT, "payload-tz.bin")          # version 2: hold-tzpet, hold-tzpet-long
+HEADER = os.path.join(HERE, "payload", "payload.h")
 
 
 def load_policy(path=os.path.join(PROFILE_DIR, "payload-policy.py")):
@@ -71,7 +84,7 @@ HARD_DENY = _policy["HARD_DENY"]              # ranges a blob never writes
 PMEM_TAIL = _policy["PMEM_TAIL"]              # where the trace object must lie
 RING_HALVES, RING_LEN = _policy["RING_HALVES"], _policy["RING_LEN"]
 RING_MAGIC_ACTIVE = 0xBEEFEEEE
-SCM_WINDOWS, SCM_DENY = _policy["SCM_WINDOWS"], _policy["SCM_DENY"]
+SCM_WINDOWS, SCM_DENY = _policy["SCM_WINDOWS"], _policy["SCM_DENY"]    # SCM_WINDOWS empty: no TrustZone pet
 LINUX_BANKS = _policy["LINUX_BANKS"]          # the memory banks the Linux kernel is given (ATAG_MEM)
 TZ_PERIOD_MIN_MS = 10000
 # layout of the preserved-memory object shared with the loader and the kernel: offsets from --pmem-base
@@ -83,7 +96,25 @@ PMEM_SIZE = 0x80000
 WDT_HZ = 32768
 BITE_MIN, BITE_MAX = 0x1FFF, 300 * WDT_HZ     # 0.25 s (the value the stock software uses for a quick reset) .. 300 s
 BB_BARK, BB_BITE = 0x4FFD8, 0x1FFF            # the stock quick-reset setting: bark 10 s, bite 0.25 s
-STOCK_BARK_S, STOCK_BITE_S = 49.99, 54.99
+
+# The SoC, from the device profile's DEV_SOC_* line (the one build.sh reads), and what follows from it.
+_c_profile = open(os.path.join(PROFILE_DIR, "device-profile.h")).read()
+_socs = [soc for soc in ("msm8960", "msm8974") if re.search(r"^#define DEV_SOC_%s 1$" % soc.upper(), _c_profile, re.M)]
+if len(_socs) != 1:
+    raise SystemExit("%s/device-profile.h must name one SoC the payload is written for (DEV_SOC_MSM8960, DEV_SOC_MSM8974)"
+                     % PROFILE_DIR)
+SOC = _socs[0]
+if SOC == "msm8960":
+    STOCK_BARK_S, STOCK_BITE_S = 49.99, 54.99
+    TICKS_PER_MS = 6750                       # DGT, 6.75 MHz
+    HOLD_PERIOD_MAX_MS = 40000
+    WDT_NAME = "KPSS watchdog registers"
+else:
+    STOCK_BARK_S, STOCK_BITE_S = 25.0, 26.0   # measured on a Passport: bark 0xC8000, bite 0xD0000
+    TICKS_PER_MS = 33                         # MPM sleep counter, 32768 Hz: waits are 0.7 % long
+    HOLD_PERIOD_MAX_MS = 20000
+    WDT_NAME = "the AP watchdog's RST register"
+REPROGRAM_FLAGS = ("F_WDT_FINAL_REPROGRAM", "F_WDT_FALLBACK", "F_WDT_JUMP_REPROGRAM")
 
 
 class Refused(Exception):
@@ -100,6 +131,10 @@ def load_defs(path=HEADER):
 
 
 D = load_defs()
+# The one device page whose base the header names (H_KPSS_BASE), and the high halves of the device
+# addresses a template of each SoC loads with movt; a template for the other SoC is refused.
+DEVICE_BASE = D["KPSS_BASE"] if SOC == "msm8960" else D["M74_WDT_BASE"]
+SOC_MOVT = {"msm8960": {D["KPSS_BASE"] >> 16}, "msm8974": {D["M74_WDT_BASE"] >> 16, D["M74_MPM_BASE"] >> 16}}
 
 
 def rol1(value):
@@ -184,6 +219,20 @@ def check_template(template):
         raise Refused("template: bad H_MEM_SIZE 0x%x" % mem)
     if template[D["H_CHECKSUM"]:hdr] != bytes(hdr - D["H_CHECKSUM"]):
         raise Refused("template: the fill area is not zero (already a blob?)")
+    if template_socs(template) != [SOC]:
+        raise Refused("template: built for %s, the device profile (%s) is %s"
+                      % (" and ".join(template_socs(template)) or "no known SoC", DEVICE, SOC))
+
+
+def template_socs(template):
+    """The SoCs whose device addresses the template's code loads (the high halves of its movt
+    instructions). static-checks.py has made sure each template names exactly its SoC's pages."""
+    halves = set()
+    for offset in range(D["PAYLOAD_HDR_SIZE"], len(template) - 3, 4):
+        word = get(template, offset)
+        if (word >> 28) != 0xF and (word & 0x0FF00000) == 0x03400000:
+            halves.add(((word >> 4) & 0xF000) | (word & 0xFFF))
+    return [soc for soc in sorted(SOC_MOVT) if SOC_MOVT[soc] <= halves]
 
 
 def deny_table(cfg):
@@ -220,9 +269,16 @@ def validate(cfg):
         targets.append((name, rng[0], rng[1]))
         return rng
 
-    if cfg["kpss_base"] not in (0, D["KPSS_BASE"]):
-        raise Refused("device register block 0x%08x: only 0x%08x (KPSS timer/watchdog) or 0 is allowed"
-                      % (cfg["kpss_base"], D["KPSS_BASE"]))
+    if cfg["kpss_base"] not in (0, DEVICE_BASE):
+        raise Refused("device register block 0x%08x: only 0x%08x (%s) or 0 is allowed"
+                      % (cfg["kpss_base"], DEVICE_BASE, "KPSS timer/watchdog" if SOC == "msm8960" else "AP watchdog page"))
+    if SOC == "msm8974":
+        reprogram = [name for name in REPROGRAM_FLAGS if cfg["flags"] & D[name]]
+        if reprogram:
+            raise Refused("%s: no watchdog reprogramming on the MSM8974 (its stock sequence is not known)"
+                          % " ".join(reprogram))
+        if cfg["timer_period"]:
+            raise Refused("timer period %d: the MPM counter wraps at 2^32 only (0)" % cfg["timer_period"])
     version = cfg.get("version", D["PAYLOAD_VERSION"])
     known = D["TZ_KNOWN_MASK"] if version == D["PAYLOAD_VERSION_TZ"] else D["F_KNOWN_MASK"]
     if cfg["flags"] & ~known:
@@ -254,9 +310,9 @@ def validate(cfg):
         raise Refused("ticks per ms %d out of range" % cfg["ticks_per_ms"])
     if cfg["stuck_limit"] < 16 or cfg["iter_cap_per_ms"] < 16:
         raise Refused("stuck limit and iteration cap must be at least 16")
-    if cfg["flags"] & D["F_WDT_PET"] and cfg["hold_count"] and cfg["hold_period_ms"] > 40000:
-        raise Refused("hold period %d ms: above 40 s with pets on (the stock bark is %.2f s)"
-                      % (cfg["hold_period_ms"], STOCK_BARK_S))
+    if cfg["flags"] & D["F_WDT_PET"] and cfg["hold_count"] and cfg["hold_period_ms"] > HOLD_PERIOD_MAX_MS:
+        raise Refused("hold period %d ms: above %d s with pets on (the stock bark is %.2f s)"
+                      % (cfg["hold_period_ms"], HOLD_PERIOD_MAX_MS // 1000, STOCK_BARK_S))
     if cfg["hold_count"] and not cfg["hold_period_ms"]:
         raise Refused("hold period 0 with a hold count")
     if not 1 <= cfg["final_tick_ms"] <= 10000:
@@ -272,7 +328,7 @@ def validate(cfg):
         wdt("jump watchdog values", cfg["jump_wdt_bark"], cfg["jump_wdt_bite"])
     if cfg["flags"] & (D["F_WDT_PET"] | D["F_WDT_FINAL_REPROGRAM"] | D["F_WDT_FALLBACK"] |
                        D["F_WDT_JUMP_PET"] | D["F_WDT_JUMP_REPROGRAM"]) and not cfg["kpss_base"]:
-        raise Refused("watchdog flags without the KPSS block")
+        raise Refused("watchdog flags without the %s" % ("KPSS block" if SOC == "msm8960" else "watchdog page"))
 
     segs = cfg["segs"]
     if len(segs) > D["MAX_SEG"]:
@@ -301,6 +357,8 @@ def validate(cfg):
             raise Refused("TrustZone pet schedule or window without F_TZ_PET")
         return deny, targets
     first_ms, period_ms, count, tries = schedule
+    if not SCM_WINDOWS:
+        raise Refused("TrustZone pets: the %s profile has no SCM buffer windows (not measured)" % DEVICE)
     if not cfg["kpss_base"] or not cfg["hold_count"]:
         raise Refused("TrustZone pets need the KPSS block (the clock) and a hold: they are sent between heartbeats")
     if not 1 <= count <= D["TZ_MAX_TOKENS"]:
@@ -454,7 +512,10 @@ def describe(blob):
         "cksum         %d %d" % (posix_cksum(blob), len(blob)),
         "flags         0x%03x %s" % (flags, " ".join(flag_names(flags)) or "-"),
         "kpss          0x%08x  ticks/ms %d  period %s  iter cap/ms %d  stuck limit %d"
-        % (g("H_KPSS_BASE"), g("H_TICKS_PER_MS"), g("H_TIMER_PERIOD") or "auto (MATCH)", g("H_ITER_CAP_PER_MS"), g("H_STUCK_LIMIT")),
+        % (g("H_KPSS_BASE"), g("H_TICKS_PER_MS"), g("H_TIMER_PERIOD") or "auto (MATCH)", g("H_ITER_CAP_PER_MS"), g("H_STUCK_LIMIT"))
+        if SOC == "msm8960" else
+        "watchdog      0x%08x  clock MPM counter 0x%08x  ticks/ms %d  iter cap/ms %d  stuck limit %d"
+        % (g("H_KPSS_BASE"), D["M74_MPM_BASE"], g("H_TICKS_PER_MS"), g("H_ITER_CAP_PER_MS"), g("H_STUCK_LIMIT")),
         "word page     %s" % ("0x%08x (0x%x bytes used)" % (g("H_WORDS_PA"), D["WORDS_BYTES"]) if g("H_WORDS_PA") else "off"),
         "text log      %s" % ("0x%08x..0x%08x" % (g("H_LOG_PA"), g("H_LOG_PA") + g("H_LOG_LEN") - 1) if g("H_LOG_PA") else "off"),
         "ring          %s" % ("0x%08x len 0x%x magic 0x%08x budget %d bytes, every %d beat(s) / %d tick(s)"
@@ -623,7 +684,7 @@ def command_decode(args):
 # ------------------------------------------------------------------ presets and the command line
 
 def base_config():
-    return dict(flags=0, kpss_base=D["KPSS_BASE"], ticks_per_ms=6750, timer_period=0, iter_cap_per_ms=400000,
+    return dict(flags=0, kpss_base=DEVICE_BASE, ticks_per_ms=TICKS_PER_MS, timer_period=0, iter_cap_per_ms=400000,
                 stuck_limit=100000, words_pa=0, words_len=0, log_pa=0, log_len=0, ring_pa=0, ring_len=0,
                 ring_magic=RING_MAGIC_ACTIVE, ring_budget=2048, ring_every=1, hold_period_ms=1000, hold_count=3,
                 hold_record_every=1, final_tick_ms=1000, final_wait_ms=90000, final_ring_every=10,
@@ -649,12 +710,21 @@ PRESETS = {
     # entry with the first token of the loader's table. Then as hold.
     "hold-tzpet": dict(flags=D["F_WDT_PET"] | D["F_WDT_FALLBACK"] | D["F_VECTORS"] | D["F_WORDS_CLEAR"] | D["F_TZ_PET"],
                hold_period_ms=10000, hold_count=90, hold_record_every=6, ring_every=30,
-               tz_first_ms=60000, tz_period_ms=0, tz_count=1, tz_tries=4096, tz_window=SCM_WINDOWS[0]),
+               tz_first_ms=60000, tz_period_ms=0, tz_count=1, tz_tries=4096, tz_window=SCM_WINDOWS[0] if SCM_WINDOWS else None),
     # The same for 30 min with a TrustZone pet every 240 s (8 tokens: 60 s, 300 s, ... 1740 s).
     "hold-tzpet-long": dict(flags=D["F_WDT_PET"] | D["F_WDT_FALLBACK"] | D["F_VECTORS"] | D["F_WORDS_CLEAR"] | D["F_TZ_PET"],
                hold_period_ms=10000, hold_count=180, hold_record_every=6, ring_every=30,
-               tz_first_ms=60000, tz_period_ms=240000, tz_count=8, tz_tries=4096, tz_window=SCM_WINDOWS[0]),
+               tz_first_ms=60000, tz_period_ms=240000, tz_count=8, tz_tries=4096, tz_window=SCM_WINDOWS[0] if SCM_WINDOWS else None),
 }
+if SOC == "msm8974":
+    # No reprogramming: hold-quick goes, and the others lose the fallback (after the hold the stock
+    # watchdog bites 26 s after the last pet). The kernel is loaded at the start of the high bank,
+    # the device tree goes at +0x01E00000 (the MSM8974 boot image's tags offset), and r1 is ~0:
+    # a device-tree kernel ignores the machine number.
+    del PRESETS["hold-quick"]
+    for _preset in PRESETS.values():
+        _preset["flags"] &= ~D["F_WDT_FALLBACK"]
+    PRESETS["kernel"].update(entry_pa=LINUX_BANKS[0][0] + 0x8000, entry_r1=0xFFFFFFFF, entry_r2=LINUX_BANKS[0][0] + 0x01E00000)
 
 
 def number(text):
@@ -689,6 +759,8 @@ def build_config(args):
         cfg["flags"] &= ~D["F_WDT_FALLBACK"]
     if args.no_words_clear:
         cfg["flags"] &= ~D["F_WORDS_CLEAR"]
+    if SOC == "msm8974" and (args.bite_ms is not None or args.jump_bite_s is not None):
+        raise Refused("--bite-ms and --jump-bite-s: no watchdog reprogramming on the MSM8974")
     if args.bite_ms is not None:
         cfg["wdt_bite"] = args.bite_ms * WDT_HZ // 1000
         cfg["wdt_bark"] = max(BB_BARK, 2 * cfg["wdt_bite"])
@@ -731,8 +803,8 @@ def command_build(args):
     print("template      %s sha256 %s" % (args.template, hashlib.sha256(template).hexdigest()))
     print("output        %s" % args.output)
     print(describe(blob))
-    print("the payload may write: its own memory; KPSS watchdog registers%s"
-          % "".join("; %s 0x%08x..0x%08x" % target for target in targets))
+    print("the payload may write: its own memory; %s%s"
+          % (WDT_NAME, "".join("; %s 0x%08x..0x%08x" % target for target in targets)))
     if cfg["flags"] & D["F_TZ_PET"]:
         print("the payload executes smc: %d TrustZone watchdog pet(s), command 0x%x, through that SCM buffer page"
               % (cfg["tz_count"], D["TZ_SCM_ID"]))
@@ -809,10 +881,12 @@ def command_tztab(args):
 
 # ------------------------------------------------------------------ self test
 
-def synthetic_template(version=None):
+def synthetic_template(version=None, soc=None):
     hdr = D["PAYLOAD_HDR_SIZE"]
     body = bytes((i * 7 + 3) & 0xFF for i in range(0x400))
     template = bytearray(hdr) + body
+    for i, half in enumerate(sorted(SOC_MOVT[soc or SOC])):    # movt r0, #half: the code names the SoC's pages
+        put(template, hdr + 4 * i, 0xE3400000 | (half >> 12) << 16 | (half & 0xFFF))
     put(template, 0, 0xEA00007E)
     for name, value in (("H_MAGIC0", D["PAYLOAD_MAGIC0"]), ("H_MAGIC1", D["PAYLOAD_MAGIC1"]), ("H_VERSION", version or D["PAYLOAD_VERSION"]),
                         ("H_HDR_SIZE", hdr), ("H_FILE_SIZE", len(template)), ("H_MEM_SIZE", 0x2000)):
@@ -832,10 +906,13 @@ def selftest():
             print("FAIL " + text)
 
     # the C tools take the same device values from device-profile.h
-    c_profile = open(os.path.join(PROFILE_DIR, "device-profile.h")).read()
+    c_profile = _c_profile
 
     def c_words(name):
-        body = re.search(r"#define\s+%s\b((?:[^\n]*\\\n)*[^\n]*)" % name, c_profile).group(1)
+        match = re.search(r"#define\s+%s\b((?:[^\n]*\\\n)*[^\n]*)" % name, c_profile)
+        if not match:                   # not in this profile (the Passport's has no SCM windows yet)
+            return []
+        body = match.group(1)
         return [int(word, 16) for word in re.findall(r"0x([0-9A-Fa-f]+)u", body)]
 
     check(c_words("DEV_HARD_DENY") == [word for first, last, _ in HARD_DENY for word in (first, last)],
@@ -843,7 +920,8 @@ def selftest():
     check(c_words("DEV_SCM_WINDOWS") == [word for pair in SCM_WINDOWS for word in pair],
           "device profile: the C and Python SCM buffer windows are the same")
     check((c_words("DEV_PMEM_TAIL_FIRST") + c_words("DEV_PMEM_TAIL_LAST")) == list(PMEM_TAIL) and
-          c_words("DEV_BLOB_FLOOR") == [HARD_DENY[SCM_DENY][1] + 1] and c_words("DEV_KPSS_BASE") == [D["KPSS_BASE"]],
+          c_words("DEV_BLOB_FLOOR") == [HARD_DENY[SCM_DENY][1] + 1] and
+          c_words("DEV_KPSS_BASE") == ([D["KPSS_BASE"]] if SOC == "msm8960" else []),
           "device profile: preserved-memory tail, blob floor and timer block agree with the C header")
     check(c_words("DEV_RAM_LO") + c_words("DEV_RAM_LAST") == [RAM_LO, RAM_LAST],
           "device profile: the C and Python RAM windows are the same")
@@ -1008,6 +1086,7 @@ def selftest():
     ]:
         refused_tz(change, text, needle, template=synthetic_template() if "version 1" in text else None)
     refused(dict(tz_first_ms=60000), "a TrustZone schedule without the flag", "without F_TZ_PET")
+    refused({}, "a template built for the MSM8974", "built for msm8974", template=synthetic_template(soc="msm8974"))
     refused(dict(tz_window=SCM_WINDOWS[0]), "a window without the flag", "without F_TZ_PET")
     # the loader's side: export text -> token table
     tokens = [hashlib.sha256(struct.pack("<I", 0x023DF119 + i) + bytes(range(32))).digest() for i in range(16)]
@@ -1175,6 +1254,9 @@ def selftest():
 
 def main():
     if sys.argv[1:] == ["--selftest"]:
+        if DEVICE != "classic":
+            raise SystemExit("the self-test is written for the Classic's profile; for an MSM8974 profile run "
+                             "hosttest/emu-msm8974.py, which checks make-payload.py as well")
         sys.exit(selftest())
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1204,7 +1286,7 @@ def main():
     build.add_argument("--bite-ms", type=number, help="quick-bite time for hold-quick and the fallback (default 250)")
     build.add_argument("--no-fallback", action="store_true")
     build.add_argument("--no-vectors", action="store_true")
-    build.add_argument("--no-timer", action="store_true", help="no KPSS access at all (no pets, no timed waits)")
+    build.add_argument("--no-timer", action="store_true", help="no device register access at all (no pets, no timed waits)")
     build.add_argument("--no-words-clear", action="store_true", help="the payload does not zero the word page at entry "
                        "(default: it zeroes everything but the loader's words 0xC0..0xDF)")
     build.add_argument("--run-id", type=number, help="also fill the runtime area with this run id (a new value "

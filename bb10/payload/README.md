@@ -56,6 +56,8 @@ BB2DROID_EMU_PYTHON=<python with unicorn> bb10/payload/hosttest/run.sh
 
 Runs `make-payload.py --selftest` (checksum, deny table, every refusal, the decoder) and `hosttest/emu.py`, which executes the two built templates under Unicorn with a model of the KPSS timer and watchdog and a stand-in for TrustZone behind `smc`. Every write the payload makes is checked against the list of places the test allows.
 
+Then `hosttest/emu-msm8974.py` runs the MSM8974 templates (`out/passport/`, built with `DEVICE=passport bb10/payload/build.sh`) on the same machine with the Passport's devices: the AP watchdog page and the MPM sleep counter, laid out as they were read on a Passport and written into the test rather than taken from `payload.h`, so that a wrong offset there fails it. Any write to the watchdog page but `RST <- 1`, and any write to the counter page, is a failure. The test also checks `make-payload.py` with the Passport's profile: the header it writes, and its refusals (watchdog reprogramming, a timer period, TrustZone pets while the profile has no SCM windows, a long hold, a template built for the Classic). The self-test of `make-payload.py` is written for the Classic's profile and refuses to run under another.
+
 The emulator is not the phone's CPU, and there is no real TrustZone, FIQ, cache, second core or watchdog in it. A pass says the logic of the code is what this document says. It says nothing about the phone.
 
 ## Making a blob
@@ -75,6 +77,12 @@ python3 bb10/payload/make-payload.py show payload.blob
 | `hold-long` | Pet every 10 s for 30 minutes, then as `hold` |
 | `hold-tzpet` | Version 2. Pet every 10 s for 900 s, with one TrustZone pet 60 s after entry |
 | `hold-tzpet-long` | Version 2. Pet every 10 s for 30 minutes, with a TrustZone pet every 240 s from 60 s on |
+
+The table is the Classic's. With `DEVICE=passport` (an MSM8974 profile) the templates come from
+`out/passport/`, and the presets change: `hold-quick` is gone and no preset has the fallback, since
+the payload does not reprogram that SoC's watchdog; after the hold, the stock watchdog bites 26 s
+after the last pet (bark 25 s). `kernel` jumps to `0x80008000` with `r1 = ~0` and the device tree
+at `r2 = 0x81E00000`. The TrustZone presets are refused until the profile has SCM buffer windows.
 
 `build -h` lists the options. `--pmem-base` places the word page at `+0` and the text log at `+0x2000..+0x3ffff` of the preserved-memory object, and denies the two parts of that object that belong to the Linux kernel (`+0x1000`, `+0x40000..`).
 

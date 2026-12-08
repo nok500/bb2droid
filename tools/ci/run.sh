@@ -119,6 +119,7 @@ bb10-host)
     step "fetch NDK r23c and the fonts" $ci/fetch-inputs.sh ndk fonts
     step "host test image" bb10_image
     step "payload build and static checks" bb10/payload/build.sh
+    step "payload build and static checks, MSM8974" env DEVICE=passport bb10/payload/build.sh
     step "payload host tests" bb10/payload/hosttest/run.sh
     step "boot bundle script host test" bb10/loader/hosttest/bundle-test.sh
     step "release assembly host test" tools/release/hosttest/run.sh

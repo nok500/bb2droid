@@ -216,6 +216,15 @@ repository: it describes one handset. Publish only the layout facts that hold fo
    `0x16D0` = `0xA5`, the stock program's own sequence) or pets it. That is a PMIC write this
    project has not made so far; it is the owner's decision. BB10's start-up configure writes
    `0x87` again, so a reboot restores it.
+   With the timer stopped the hold ends in a reset, as the AP watchdog says it should.
+   `bb10/afp-timer` (decided by the owner) clears `0x1645` bit 7 that way. On 2026-12-08 19:41
+   the 6-pet hold (run id `0x12080005`) was started after `pmic-wdpause off` returned `PAUSED`
+   and `afp-timer off` read back `0x07`. Entry at 19:41:57; the screen went dark and the phone
+   restarted by itself, with no key pressed. BB10 recorded reset 12 at 19:43:24, "trustzone
+   initiated" by `err_fatal__krait_wd`, 87 s after entry (60 s of pets, then the 25 s bark),
+   and `reset-cause`'s hard reset a second later; no "TFT watchdog", no power-off. Both PMIC
+   watchdogs and `0x1645` (`0x87`) were back as stock after the boot. So the timer was what
+   switched the phone off, and a handoff can now hold past 72 s.
 10. **The memory banks given to Linux** (`LINUX_BANKS`): decided, not measured. The first
    kernels get the high bank, `0x80000000`–`0xDFFFFFFF` (see "Decisions").
 

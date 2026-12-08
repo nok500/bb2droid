@@ -88,11 +88,16 @@ repository: it describes one handset. Publish only the layout facts that hold fo
    mask every core (CPSR `0x6000019f` on all four), hold 10 and 100 ms on the MPM count (327 and
    3276 ticks; the loop count agrees), release, and every core unmasks and returns; QNX goes on.
    Each other core parked within a few iterations of T0's GO.
-8. **The handoff with three parked cores**: built and tested on the computer, not yet on the
-   phone. Each other core parks in a slot of its own in the park page (`+0x000`, `+0x800`,
-   `+0xC00`). `handoff --check` and the rehearsal (`--dry`) run on four cores; a real run is
-   refused (`REFUSED-REAL-RUN`) until the PMIC watchdog is understood. The next phone step
-   is `handoff --dry` with a Passport blob, the trace object and the park page reserved.
+8. **The handoff with three parked cores**: the rehearsal done, with the Passport build of
+   `02f5565`. `pmem-object reserve` put the trace object at `0xD15000` and the park page at
+   `0xD95000`, the start of the free tail. `handoff --check` passed, and `handoff --dry` with a
+   hold blob returned `HANDOFF-DRY-OK`: the threads on CPU1, CPU2 and CPU3 were READY within
+   5 ms; each core masked, switched to the loader's table, went into the stub of its own slot
+   (`+0x000`, `+0x800`, `+0xC00`) with SCTLR `0x10c57878` (MMU and data cache off), slept, and
+   came back on CPU0's one `sev` (two looks at its release word each); CPU0 turned its own MMU
+   and data cache off and on, and the blob and table read back unchanged. The masked section took
+   335 µs on the MPM count; QNX carried on. A real run stays refused on four cores until the PMIC
+   watchdog is understood.
 9. **The memory banks given to Linux** (`LINUX_BANKS`): decided, not measured. The first
    kernels get the high bank, `0x80000000`–`0xDFFFFFFF` (see "Decisions").
 

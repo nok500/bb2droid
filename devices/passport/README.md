@@ -172,6 +172,15 @@ repository: it describes one handset. Publish only the layout facts that hold fo
    Either the payload ran for two minutes, or something else on the phone acts after about two
    minutes without QNX. The procedure also needs `pathtrust` on `pmic-wdpause.sh`; without it
    `sh` refuses the script (the `&&` in the run command stops there).
+   A third run (a `hold-long` blob cut to 3 pets 10 s apart, run id `0x12080004`) settles that
+   the payload runs: it entered at 19:19:47 (the computer's clock, as the loader's last line
+   arrived) and the first boot after the reset read the clock as 19:20:43, about a second into
+   that boot. So the reset came about 55 s after entry: 30 s of pets and the 25 s bark, as the
+   blob's timeline says, against about 25 s had the payload not run. The phone reset by itself,
+   the same two resets as the first run (the watchdog's, handled by TrustZone, then the hard
+   reset BB10's `reset-cause` asks for). The rehearsal before it was refused once,
+   `REFUSED-TABLE-UNSTABLE` with a placement conflict (the process had mapped something at the
+   identity slot by the time the section began), and passed when repeated.
 10. **The memory banks given to Linux** (`LINUX_BANKS`): decided, not measured. The first
    kernels get the high bank, `0x80000000`–`0xDFFFFFFF` (see "Decisions").
 

@@ -105,6 +105,7 @@ t 0 INFO-OK 'cpu1 .*(no answer|timed out|not read)' "$E" BB2DROID_FAKE_CPU1_OFFL
 
 # --- usage errors: nothing may start
 t 1 USAGE - 'prepare|ENTER' -- bogus
+t 1 USAGE - 'prepare|ENTER' -- --pmic-wdogs-paused info   # an option of builds for more than two cores
 t 1 USAGE - 'prepare|ENTER' -- irqoff 2 1
 t 1 USAGE - 'prepare|ENTER' -- irqoff 0 0
 t 1 USAGE - 'prepare|ENTER' -- irqoff 0 500

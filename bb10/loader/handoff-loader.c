@@ -27,6 +27,11 @@
  *                                on CPU0 and jumps to the blob.
  *                                --dry: rehearsal with the real code, returns (see below);
  *                                --check: every check and the copy, nothing masked.
+ *                                On a phone with more than two cores a real run also needs
+ *                                --pmic-wdogs-paused (builds for such a phone only): the
+ *                                operator's word that both PMIC watchdogs are paused
+ *                                (tools/pmic-wdpause off returned PAUSED). The loader cannot
+ *                                see the PMIC.
  *                                A blob with relocation segments (a kernel) is given as a bundle:
  *                                the blob followed by the segments' bytes (pack-bundle.py).
  *
@@ -123,6 +128,9 @@ static int (*g_t1_fn)(struct crit_args *); /* what T1 runs; NULL = rally_t1 */
 static const char *g_log_path;             /* the -l argument, to reopen the log (handoff) */
 static int g_notimer;
 static int g_nolock;
+#if DEV_CPUS > 2
+static int g_pmic_paused; /* --pmic-wdogs-paused: see the gate in cmd_handoff */
+#endif
 static uint32_t g_ballast_mb = BALLAST_DEFAULT_MB;
 static uint64_t g_cps;                 /* syspage cycles_per_sec, in ClockCycles() units */
 static struct crit_args g_args __attribute__((aligned(256)));
@@ -308,6 +316,9 @@ static int usage(void)
         "         [--tzwdt-state <tzwdt-state export file> [--min-left-s <0..480, default %u>]]\n"
         "         without --dry or --check this does not come back\n",
         OWX_MIN_LEFT_S);
+#if DEV_CPUS > 2
+    out("         a real run on this phone: --pmic-wdogs-paused, after tools/pmic-wdpause off\n");
+#endif
     out("         --tzwdt-state: a TrustZone pet blob gets its token table; a kernel bundle (segments)\n"
         "         gets the Q20Z block at park page +0x%x\n", OWQ_OFFSET);
     return tio_end(1, "USAGE");
@@ -2724,15 +2735,23 @@ static int cmd_handoff(const char *path, uint32_t pmem_base, uint32_t park_base,
 
 #if DEV_CPUS > 2
     /* Every other core parks in a slot of its own (handoff_n), and a rehearsal brings them all
-     * back. A real run stays refused on such a phone until what it needs is known: the PMIC
-     * watchdog and its pause (stage 3 of devices/passport/README.md). The test reads the system
-     * page, not DEV_CPUS: a constant would let the compiler drop the masked path the build checks
-     * look at. */
-    if (!check_only && !rehearse && _syspage_ptr->num_cpu > 2) {
-        out("LOADER handoff num_cpu=%u: a real run is not allowed on this phone yet; --dry (the rehearsal) "
-            "and --check run\n",
+     * back. On the phone of such a build (the Passport) the stock watchdog program runs two PMIC
+     * watchdogs besides the AP watchdog, however many cores are online, and nothing after a real
+     * run pets them: a real run needs both paused first (tools/pmic-wdpause off), which this
+     * program cannot see, so the operator says so with --pmic-wdogs-paused. Without it a real run
+     * is refused before anything is read. The option is read at run time, so the compiler keeps
+     * the masked path the build checks look at. */
+    if (!check_only && !rehearse) {
+        if (!g_pmic_paused) {
+            out("LOADER handoff num_cpu=%u: a real run needs both PMIC watchdogs paused first "
+                "(tools/pmic-wdpause off) and --pmic-wdogs-paused; --dry (the rehearsal) and --check run "
+                "without\n",
+                (unsigned)_syspage_ptr->num_cpu);
+            return tio_end(3, "REFUSED-REAL-RUN");
+        }
+        out("LOADER handoff num_cpu=%u --pmic-wdogs-paused: a real run, on the operator's word that both "
+            "PMIC watchdogs are paused\n",
             (unsigned)_syspage_ptr->num_cpu);
-        return tio_end(3, "REFUSED-REAL-RUN");
     }
 #endif
 
@@ -3983,6 +4002,10 @@ int main(int argc, char **argv)
             check_only = 1;
         else if (strcmp(arg, "--no-pet") == 0)
             no_pet = 1;
+#if DEV_CPUS > 2
+        else if (strcmp(arg, "--pmic-wdogs-paused") == 0)
+            g_pmic_paused = 1;
+#endif
         else if (arg[0] == '-' || count == 3)
             return usage();
         else
@@ -4000,6 +4023,9 @@ int main(int argc, char **argv)
         (have_ballast && strcmp(words[0], "mmucycle") != 0 && strcmp(words[0], "handoff") != 0) ||
         ((blob || have_pmem || have_park || have_mode || check_only || no_pet || bide_state || have_left) &&
          strcmp(words[0], "handoff") != 0) ||
+#if DEV_CPUS > 2
+        (g_pmic_paused && (strcmp(words[0], "handoff") != 0 || check_only || g_dry)) ||
+#endif
         (have_left && !bide_state))
         return usage();
     if (strcmp(words[0], "handoff") == 0) {

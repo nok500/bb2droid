@@ -12,9 +12,11 @@
 # - the commands that return to QNX (info, irqoff, rally, cache, flush, ttbr, mmucycle) work;
 #   rally masks every core, each other core in a thread of its own on its own argument block;
 # - handoff parks every other core, each in its own slot of the park page, and the rehearsal
-#   (--dry) brings them all back; a real run is refused with more than two cores online, and runs
-#   on two (CPU1 alone, through the same code). A core that does not reach its stub or does not
-#   come back is named.
+#   (--dry) brings them all back; a real run is refused without --pmic-wdogs-paused (the
+#   operator's word that both PMIC watchdogs are paused), on four cores online or two, and with
+#   it "jumps" with every other core parked in its slot (on two, CPU1 alone, through the same
+#   code). The option is refused with --check, --dry and other commands. A core that does not
+#   reach its stub or does not come back is named.
 # The shim reserves the trace object and the park page first in the profile's free tail
 # (0xd15000, 0xd95000), as `pmem-object reserve` does on the phone; check-msm8974.c covers the
 # header and mapping checks with a Passport blob in more detail.
@@ -103,7 +105,10 @@ DEVICE=$device python3 -I "$root/bb10/payload/make-payload.py" build --preset ho
     --template "$template" -o "$B" > "$work/flow-hold.build.txt" 2>&1 ||
     { echo "flow-msm8974: make-payload.py could not build the test blob"; exit 1; }
 H="handoff --blob $B --pmem-base d15000 --park-base d95000"
-t 3 REFUSED-REAL-RUN 'num_cpu=4: a real run is not allowed on this phone yet' 'map-rw|ENTER|blob (pa|mem_size)' $F -- $H
+t 3 REFUSED-REAL-RUN 'num_cpu=4: a real run needs both PMIC watchdogs paused first \(tools/pmic-wdpause off\) and --pmic-wdogs-paused' 'map-rw|ENTER|blob (pa|mem_size)' $F -- $H
+t 1 USAGE - 'ENTER|map-rw' $F -- --check --pmic-wdogs-paused $H
+t 1 USAGE - 'ENTER|map-rw' $F -- --dry --pmic-wdogs-paused $H
+t 1 USAGE - 'ENTER' $F -- rally 10 --pmic-wdogs-paused
 t 2 BLOB-READ-FAILED - 'REFUSED|ENTER' $F -- handoff --blob "$work/no-such.blob" --pmem-base d15000 --park-base d95000 --check
 t 0 HANDOFF-CHECK-OK 'preservedmem object bb2droid_trace pa=0x00d15000 size=0x80000' 'ENTER|REFUSED' $F -- --check $H
 t 0 HANDOFF-DRY-OK 'park page: the slots of cpu2..cpu3 from \+0x800 written, read back wrong_words=0$' - $F -- --dry $H
@@ -124,17 +129,37 @@ t 4 HANDOFF-CPU1-LOST 'the core that did not answer: cpu2$' - $F BB2DROID_FAKE_T
 t 4 HANDOFF-CPU1-LOST 'cpu2 did not come back \(state PARKED\)' 'cpu[13] did not' $F BB2DROID_FAKE_T1_NOBACK=2 -- --dry $H
 t 4 HANDOFF-CPU1-LOST 'cpu3 did not come back \(state PARKED\)' - $F BB2DROID_FAKE_T1_NOSTUB=3 BB2DROID_FAKE_T1_NOBACK=3 -- --dry $H
 t 3 CPU-UNAVAILABLE 't3 not READY' 'ENTER' $F BB2DROID_FAKE_OFFLINE_CPU=3 -- --dry $H
-# with two cores online a real run goes through the same code with CPU1 alone, and "jumps"
-env BB2DROID_FAKE_NCPU=2 "$bin" $H > "$out" 2>&1
+# the PMIC watchdogs run however many cores are online: with two the option is needed as well
+t 3 REFUSED-REAL-RUN 'num_cpu=2: a real run needs both PMIC watchdogs paused first' 'map-rw|ENTER|blob (pa|mem_size)' BB2DROID_FAKE_NCPU=2 -- $H
+# with two cores online and the option a real run goes through the same code with CPU1 alone,
+# and "jumps"
+env BB2DROID_FAKE_NCPU=2 "$bin" --pmic-wdogs-paused $H > "$out" 2>&1
 if [[ $? == 0 ]] && ! grep -q '^LOADER RESULT' "$out" &&
     grep -Eq '^SHIM JUMP pc=0x90909000 cpu=0 sctlr=0x10c57878 cpsr=0x600001df t1=PARKED t0_cmd=4 wdt_rst_written=1$' "$out" &&
     grep -Eq '^SHIM JUMP cpu1 stub pa=0x00d95000 state=PARKED .*release=0x00000000 mode=wfe' "$out"; then
     pass=$((pass + 1))
-    echo "ok   jump :: BB2DROID_FAKE_NCPU=2 handoff-loader $H"
+    echo "ok   jump :: BB2DROID_FAKE_NCPU=2 handoff-loader --pmic-wdogs-paused $H"
 else
     fail=$((fail + 1))
-    echo "FAIL jump :: BB2DROID_FAKE_NCPU=2 handoff-loader $H"
+    echo "FAIL jump :: BB2DROID_FAKE_NCPU=2 handoff-loader --pmic-wdogs-paused $H"
     tail -5 "$out"
+fi
+
+# with four cores and --pmic-wdogs-paused a real run goes ahead: CPU1 in its slot at +0x000,
+# CPU2 and CPU3 in theirs, all parked and not released, and CPU0 "jumps" to the blob
+env $F "$bin" --pmic-wdogs-paused $H > "$out" 2>&1
+if [[ $? == 0 ]] && ! grep -q '^LOADER RESULT' "$out" &&
+    grep -q '^LOADER handoff num_cpu=4 --pmic-wdogs-paused: a real run' "$out" &&
+    grep -Eq '^SHIM JUMP pc=0x90909000 cpu=0 sctlr=0x10c57878 cpsr=0x600001df t1=PARKED t0_cmd=4 wdt_rst_written=1$' "$out" &&
+    grep -Eq '^SHIM JUMP cpu1 stub pa=0x00d95000 state=PARKED .*release=0x00000000 mode=wfe' "$out" &&
+    grep -Eq '^SHIM JUMP cpu2 stub slot=\+0x800 state=PARKED mpidr=0x80000002 release=0x00000000$' "$out" &&
+    grep -Eq '^SHIM JUMP cpu3 stub slot=\+0xc00 state=PARKED mpidr=0x80000003 release=0x00000000$' "$out"; then
+    pass=$((pass + 1))
+    echo "ok   jump :: handoff-loader --pmic-wdogs-paused $H"
+else
+    fail=$((fail + 1))
+    echo "FAIL jump :: handoff-loader --pmic-wdogs-paused $H"
+    grep '^SHIM JUMP\|^LOADER handoff num_cpu\|RESULT' "$out" | tail -8
 fi
 
 echo "flow-msm8974: $pass passed, $fail failed"

@@ -1667,6 +1667,12 @@ static int handoff_model(struct crit_args *a, int dry, int many)
                    park_page[OWK_SCTLR / 4], park_page[OWK_MPIDR / 4], park_page[OWK_RELEASE / 4],
                    park_page[OWK_MODE / 4] == OWK_MODE_POLL ? "poll" : "wfe", park_page[OWK_CAP / 4],
                    park_page[OWK_REHEARSAL / 4]);
+            for (k = 1; k < n; k++) /* the other parked cores, each in its own slot */
+                printf("SHIM JUMP cpu%u stub slot=+0x%03x state=%s mpidr=0x%08x release=0x%08x\n", k + 1,
+                       (unsigned)park_slot_of(&s[k]),
+                       park_page[(park_slot_of(&s[k]) + OWK_STATE) / 4] == OWK_PARKED ? "PARKED" : "?",
+                       park_page[(park_slot_of(&s[k]) + OWK_MPIDR) / 4],
+                       park_page[(park_slot_of(&s[k]) + OWK_RELEASE) / 4]);
             printf("SHIM JUMP blob id=0x%08x rt_magic=0x%08x rt_words=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
                    ow_le32(blob + OWH_O_RT_RUN_ID), ow_le32(blob + OWH_O_RT_MAGIC),
                    ow_le32(blob + OWH_O_RT_WORDS), ow_le32(blob + OWH_O_RT_WORDS + 4),

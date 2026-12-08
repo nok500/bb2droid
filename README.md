@@ -17,7 +17,29 @@ How it works: [docs/architecture.md](docs/architecture.md).
 |---|---|---|
 | BlackBerry Classic (Q20), model SQC100-1 | BB10 10.3.3.3216 | Supported. The only device this has run on |
 | Other Classic models, other firmware versions | | Not supported, not tested. Several values are tied to this exact firmware build |
-| Other BB10 phones (Q10, Z10, Z30, Passport, …) | | Not supported. The repository layout is prepared for more devices: see the [porting checklist](docs/porting.md) |
+| BlackBerry Passport | | Not supported. A port is in progress in this fork: the handoff works and a first kernel starts but stops early ([devices/passport](devices/passport/README.md)) |
+| Other BB10 phones (Q10, Z10, Z30, …) | | Not supported. The repository layout is prepared for more devices: see the [porting checklist](docs/porting.md) |
+
+### The BlackBerry Passport port (this fork)
+
+This fork of [meowingwhitey/bb2droid](https://github.com/meowingwhitey/bb2droid) ports bb2droid to
+the BlackBerry Passport (MSM8974, four Krait cores, PM8941 over SPMI). The Classic's support
+stays as it is upstream. Where the port stands on 2026-12-08, each step run on one phone:
+
+- **Done:** the Passport's memory, watchdogs and clock are measured from BB10; the loader and
+  payload hand off on its four cores (three parked, the payload on CPU0); handoffs that only
+  return to BB10 reset at the time their watchdog pets predict.
+- **In progress:** the first kernel ([kernel/msm8974](kernel/msm8974/README.md)), a minimal
+  machine on the BBAndroids Linux 3.4 tree. The payload enters it, and timing checkpoints show it
+  gets past `time_init` and stops before `calibrate_delay` returns, most likely because the
+  timer's interrupt does not arrive.
+- **Next:** find why the timer's interrupt does not arrive, then the kernel to `/init`, a USB shell
+  from the kernel's own ramdisk, and Android to `adb`.
+
+Nothing has run Android on a Passport yet, and nothing from the port is in a release. The phone
+offers no console after the handoff and BB10 wipes RAM on the way back, so every result so far
+comes from the time at which the AP watchdog resets the phone. Details, measurements and
+decisions: [devices/passport/README.md](devices/passport/README.md).
 
 ## Status
 

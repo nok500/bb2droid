@@ -5,10 +5,30 @@
 
 The device folder for the BlackBerry Passport (SQW100 series, MSM8974AA). Its memory layout is
 measured (`hardware/memory-map.csv`, from `tools/ram-map`), and the memory values of the
-profile in `bb10/` come from it. The rest is not measured yet: `device-profile.h` says so
-(`DEV_PROFILE_COMPLETE 0`), which lets only `pmem-object` be built for this phone, and the other
-two files stop the build with an error that names what is missing. Nothing in
-`devices/classic/` holds for this phone. Read [docs/porting.md](../../docs/porting.md) first.
+profile in `bb10/` come from it, as do the watchdog and clock pages and the core count. The
+TrustZone (SCM) windows are not measured yet: `device-profile.h` says so
+(`DEV_PROFILE_COMPLETE 0`), which lets only the tools listed under "Files" be built for this
+phone, and `tzwdt-firmware-profile.h` stops the build with an error that names what is missing.
+Nothing in `devices/classic/` holds for this phone. Read [docs/porting.md](../../docs/porting.md)
+first.
+
+## Where it stands (2026-12-08)
+
+Nothing here boots Android yet. Each step below ran on one retail Passport; none of it has been
+tried on another one.
+
+| Stage | What | State |
+|---|---|---|
+| 1 | Measure from BB10, read-only | Done: RAM map, preserved memory, the AP watchdog, the MPM clock, the PMIC watchdogs (below) |
+| 2 | Loader and payload for the MSM8974 | Done: the handoff parks CPU1 to CPU3, each in its own slot of the park page, and the payload runs on CPU0 |
+| 3 | Handoffs that only return to BB10 | Done, by timing: holds of 0, 3 and 6 pets reset at 25, 55 and 87 s. RAM does not survive (BB10's `reset-cause` follows every watchdog reset with a hard reset), so the reset time is the only result |
+| 4 | A first kernel ([`kernel/msm8974`](../../kernel/msm8974/README.md)) | Runs, and stops early. A stand-in kernel ([`jump-probe`](../../kernel/msm8974/jump-probe/README.md)) showed that the payload enters a kernel at `0x80008000`. The kernel with timing checkpoints got past `time_init` and stopped before `calibrate_delay` returned: most likely the timer's interrupt never reaches the CPU. Next: a run whose reset time says whether the timer counts, whether its interrupt goes pending in the GIC, and whether it reaches the CPU |
+| 5 | A USB shell, then Android to `adb` | Not started |
+| 6 | Android on screen | Not started |
+
+A handoff on this phone needs the PMIC watchdogs and the AFP timer paused first
+(`tools/pmic-wdpause off`, which runs `bb10/afp-timer off`), and the loader's
+`--pmic-wdogs-paused`; see items 7 to 9 below.
 
 ## How far this phone is from the Classic
 
@@ -259,5 +279,6 @@ the phone. Build with `DEVICE=passport`, which allows only what the profile supp
 | `bb10/device-profile.h` | Memory values, the watchdog and clock pages and the core count filled in; the SCM windows missing; marked incomplete, so of the tools only `pmem-object`, `physmem-read` (alloc, peek, spmi and pmicwd) and the loader build |
 | `bb10/payload-policy.py` | The same memory values and the Linux bank; no SCM windows yet, so `make-payload.py` refuses TrustZone pets |
 | `bb10/tzwdt-firmware-profile.h` | Skeleton; stops the build |
+| `boot/default.json` | The boot configuration of the first kernels: ATAGs at `0x81E00000` with the high bank, `zImage-dtb` at `0x80008000`, the command line of the kernel's watchdog driver ([`boot/README.md`](boot/README.md)) |
 
-`boot/` and `android/` come later, in the order of the porting checklist.
+`android/` comes later, in the order of the porting checklist.

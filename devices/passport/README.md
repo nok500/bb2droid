@@ -82,7 +82,12 @@ repository: it describes one handset. Publish only the layout facts that hold fo
    CPU0's (per-core kernel tables) and its VBAR reads 0. Neither matters for parking: the park
    path sets TTBCR to 0, so TTBR1 is not used while a core is out of QNX and is never written,
    and with SCTLR.V set on every core (high vectors) VBAR is not used.
-7. **The memory banks given to Linux** (`LINUX_BANKS`): decided, not measured. The first
+7. **The rally on four cores**: done, with the Passport build of `2b35b48`. `handoff-loader rally
+   10` and `rally 100` start a thread on each of CPU1, CPU2 and CPU3 (all READY within 5 ms),
+   mask every core (CPSR `0x6000019f` on all four), hold 10 and 100 ms on the MPM count (327 and
+   3276 ticks; the loop count agrees), release, and every core unmasks and returns; QNX goes on.
+   Each other core parked within a few iterations of T0's GO.
+8. **The memory banks given to Linux** (`LINUX_BANKS`): decided, not measured. The first
    kernels get the high bank, `0x80000000`–`0xDFFFFFFF` (see "Decisions").
 
 Do not run a tool built for the Classic on a Passport. `physmem-read` and `register-dump` read

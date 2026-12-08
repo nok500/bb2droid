@@ -76,7 +76,7 @@ t 0 RALLY-OK 'ENTER rally variant=real cores=4' - $F -- rally 10
 for n in 1 2 3; do
     t 0 RALLY-OK "t$n state=DONE result=0\\(ok\\) mpidr=0x8000000$n .*masked=0x600001df.*parked_exit=word-changed t0_saw=PARKED" - $F -- rally 10
 done
-t 0 RALLY-OK 'rally cores=4 not_parked=none' 'FAIL' $F -- rally 100
+t 0 RALLY-OK 'rally cores=4 not_parked=none rally_us' 'FAIL' $F -- rally 100
 t 0 RALLY-OK 'rally cores=2 not_parked=none' 't2 ' BB2DROID_FAKE_NCPU=2 -- rally 10
 t 0 RALLY-DRY-OK 't3 state=DONE.*t0_saw=PARKED' "$M" $F -- --dry rally 10
 # a core that does not come: CPU3 never reaches its core, or its thread runs on another (the C side

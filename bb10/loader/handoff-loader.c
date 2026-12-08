@@ -1438,9 +1438,12 @@ static int cmd_rally_n(uint32_t ms)
     report_time(a, &before, &after, rc == CRIT_OK);
     for (i = 0; i < g_sec_count && (a->sec_failed == 0xFFFFFFFFu || i <= a->sec_failed); i++)
         used += a->poll_iters - g_sec[i].poll_left;
-    out("LOADER rally cores=%lu not_parked=%s%lu rally_us_by_iters=%lu\n", (unsigned long)g_sec_count + 1,
-        a->sec_failed == 0xFFFFFFFFu ? "none" : "cpu", a->sec_failed == 0xFFFFFFFFu ? 0ul : (unsigned long)a->sec_failed + 1,
-        (unsigned long)iters_us(used));
+    if (a->sec_failed == 0xFFFFFFFFu)
+        out("LOADER rally cores=%lu not_parked=none rally_us_by_iters=%lu\n", (unsigned long)g_sec_count + 1,
+            (unsigned long)iters_us(used));
+    else
+        out("LOADER rally cores=%lu not_parked=cpu%lu rally_us_by_iters=%lu\n", (unsigned long)g_sec_count + 1,
+            (unsigned long)a->sec_failed + 1, (unsigned long)iters_us(used));
     bad += sec_finish(rc);
     alive();
     if (rc != CRIT_OK)

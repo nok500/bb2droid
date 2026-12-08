@@ -36,7 +36,8 @@ What that means for the rest of the repository:
   slot of its own in the park page; on this phone it runs `handoff --check` and the rehearsal,
   and refuses a real run until the PMIC watchdog below is understood.
 - **PMIC watchdog.** `physmem-read ssbi` and `pmicwd`, and the kernel's PMIC watchdog driver,
-  talk to the PM8922 over SSBI. The Passport needs an SPMI version of both.
+  talk to the PM8922 over SSBI. The Passport needs an SPMI version of both; what the stock
+  software does is in stage 5 below.
 - **TrustZone watchdog.** Not studied. Whether the Passport firmware has one of the same design,
   and which stock processes service it, is the first open question (see
   `bb10/tzwdt-firmware-profile.h`).
@@ -73,7 +74,27 @@ repository: it describes one handset. Publish only the layout facts that hold fo
    (`DEV_KPSS_BASE`) becomes two pages here, which is a change to the payload and the loader
    before it is a profile value.
 5. **Stock processes**: which ones service the watchdogs, and under which names; the SCM buffer
-   windows (`DEV_SCM_WINDOWS`) belong to that study.
+   windows (`DEV_SCM_WINDOWS`) belong to that study. The PMIC watchdog part is read, from the
+   stock `/proc/boot/watchdog` (the same program as the Classic's, `watchdog-msm8960`, built
+   2015-07-23) and its log, not yet from the PMIC itself:
+   - One process, `/proc/boot/watchdog -U 64:64`, pets three watchdogs every 50 s: the AP
+     watchdog (`Krait`), the PMIC watchdog (`PMIC`) and the charger's (`AFP`, the "TFT" one).
+     There is no `/dev/pmic`; it reaches the PM8941 through `/dev/spmi`, with a devctl the
+     tool sends itself: read `0xC01C0502`, write `0x801C0501`, read-modify-write `0xC01C050A`.
+     Each sends a 28-byte header (slave id, a second word, 0 here, the register address and the
+     length) and the data.
+   - The PMIC watchdog is the power-on block's, in slave 0, laid out as in the Linux
+     `qpnp-power-on` driver: bark timer `0x854`, bite timer `0x855`, reset type `0x856`,
+     enable `0x857` (bit 7), pet `0x858` (write 1). The tool disables it, writes the timers
+     and the reset type, and enables it again; a pet is the one write to `0x858`.
+   - Its masks for `-d` and `-e` are 1 the AP watchdog, 2 the PMIC watchdog and 4 the charger's.
+     The Classic's boot chooser pauses with `-d 4`, which on the Classic's SSBI path is the
+     register the Classic calls the PMIC watchdog (`0x2B1`); on this phone 4 is the charger's,
+     so the pause is `-d 2`, and the check is a read of `0x857`. The tool takes a different path
+     on an ASIC family of 1, which the MSM8974's QTimer at `0xF9021000` suggests this phone is.
+     Not yet confirmed, and nothing has been paused or written.
+   - Still to read on the phone: `0x854`–`0x857` (the timers the stock software sets, and
+     whether the watchdog is on), through a read-only `spmi` command of `physmem-read`.
 6. **The loader's clock and masked section**: done, with the Passport build of the loader
    (`DEVICE=passport bb10/loader/build.sh`), run as root from a folder under `/var/rootdata` after
    `pathtrust`. `handoff-loader info` sees four cores, measures the MPM counter from CPU0 and CPU1

@@ -18,6 +18,8 @@ Read [architecture.md](architecture.md) first.
 - [ ] The SoC family. The kernel series in `kernel/msm8960` is for the MSM8960 family (in
       principle the Q10, Z10 and Z30 as well). Another SoC family, such as the Passport's, needs
       a separate kernel series and is a different project in scale.
+      [`devices/passport`](../devices/passport/) holds the Passport's unmeasured profile and
+      what is known of the distance from the Classic.
 
 ## What `devices/<name>/` must contain
 

@@ -34,8 +34,8 @@ What that means for the rest of the repository:
   AP watchdog page at `0xF9017000` and count time on the MPM sleep counter, and their host tests
   run them with models of those two pages. The loader parks each of the three other cores in a
   slot of its own in the park page; on this phone it runs `handoff --check` and the rehearsal,
-  and asks for `--pmic-wdogs-paused` on a real run, after both PMIC watchdogs below are paused
-  with `tools/pmic-wdpause off`.
+  and asks for `--pmic-wdogs-paused` on a real run, after both PMIC watchdogs below, and the AFP
+  one's timer, are paused with `tools/pmic-wdpause off`.
 - **PMIC watchdogs.** `physmem-read ssbi` and `pmicwd`, and the kernel's TFT watchdog driver,
   talk to the PM8922 over SSBI. The Passport's PM8941 has two watchdogs on SPMI, the PMIC one
   and the thermal one (`AFP`, the Classic's TFT), and a handoff pauses both (stage 5 below);
@@ -115,6 +115,9 @@ repository: it describes one handset. Publish only the layout facts that hold fo
      `PAUSED` with `0x857` and `0x86B` both `0x00`, and `on` returned `RESTORED` with both back
      at `0x80`; the timers stayed as they were. `-e 6` returned at once, so this phone takes
      the program's SPMI path, as read from the program. The stock daemon kept running.
+     Since the stage 3 runs below, `off` also runs `bb10/afp-timer off` and `on` runs
+     `afp-timer on`: `PAUSED` and `RESTORED` then need the AFP timer's enable (`0x1645` bit 7)
+     to read 0 or 1 as well.
 6. **The loader's clock and masked section**: done, with the Passport build of the loader
    (`DEVICE=passport bb10/loader/build.sh`), run as root from a folder under `/var/rootdata` after
    `pathtrust`. `handoff-loader info` sees four cores, measures the MPM counter from CPU0 and CPU1

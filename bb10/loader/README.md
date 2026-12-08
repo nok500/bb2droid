@@ -109,7 +109,8 @@ Classic, every block gets `CMD_ABORT` and every release word is written, and the
 build has none of it, and its image is the one built before. On such a phone `handoff --check`
 and the rehearsal (`--dry`) run. A real run is refused (`REFUSED-REAL-RUN`) unless it is given
 `--pmic-wdogs-paused`, an option only such a build has: the operator's word that both PMIC
-watchdogs are paused, which `tools/pmic-wdpause off` does and checks. The loader cannot see the
+watchdogs are paused, which `tools/pmic-wdpause off` does and checks (with the AFP watchdog's
+timer, through `bb10/afp-timer`). The loader cannot see the
 PMIC, and the stock program runs those watchdogs however many cores are online, so the option is
 asked for on every real run, and refused with `--check`, `--dry` and other commands (see
 [`devices/passport`](../../devices/passport/README.md)). The other commands return to QNX and

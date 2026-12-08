@@ -92,12 +92,8 @@ and read back `0x87`. BB10 kept running throughout.
 
 
 As root, from a folder under `/var/rootdata` after `/proc/boot/pathtrust "!<file>"`, as for the
-other tools. For a stage 3 handoff, after `pmic-wdpause off` returned `PAUSED`:
-
-```sh
-./afp-timer off && ./handoff-loader ... --pmic-wdogs-paused handoff ...
-```
-
-and, if the run comes back to BB10 without a reboot, `./afp-timer on` and `pmic-wdpause on`.
+other tools. For a stage 3 handoff it is not run by hand:
+[`tools/pmic-wdpause`](../../tools/pmic-wdpause/README.md) runs `afp-timer off` and `on` itself,
+from `physmem-read`'s folder, and returns `PAUSED` only once the timer is off as well.
 While the timer is off and BB10 is not running, nothing pets or watches the charger's watchdog;
 keep the tests short and the phone in sight, as for any handoff.

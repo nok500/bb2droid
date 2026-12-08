@@ -161,6 +161,17 @@ repository: it describes one handset. Publish only the layout facts that hold fo
    writing to IMEM, which this project does not do. The reset came about 29 s after entry
    (the boot report's clock against the loader's start), which fits three pets and a 25 s
    bark better than none, but is a hint, not a proof that the payload ran.
+   A second run (loader `047947e`, a `hold-long` blob cut to 12 pets 10 s apart, run id
+   `0x12080003`) was meant to time the reset: about 145 s after entry if the payload pets, about
+   25 s if it does not. The phone went dark, by the operator's watch, about 150 s after entry,
+   which fits a payload that petted for two minutes. But it did not reset: it stayed off until
+   it was switched on with the power key. BB10 recorded only that start ("power loss", PON
+   reason `0x80`, the power key), no reset at the time it went dark, and the IMEM flags read as
+   garbage, so IMEM had lost power too. What switched the phone off is not known: both PMIC
+   watchdogs were paused, and the first run, which barked after 25 s, ended in a warm reset.
+   Either the payload ran for two minutes, or something else on the phone acts after about two
+   minutes without QNX. The procedure also needs `pathtrust` on `pmic-wdpause.sh`; without it
+   `sh` refuses the script (the `&&` in the run command stops there).
 10. **The memory banks given to Linux** (`LINUX_BANKS`): decided, not measured. The first
    kernels get the high bank, `0x80000000`–`0xDFFFFFFF` (see "Decisions").
 

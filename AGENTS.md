@@ -20,6 +20,7 @@ card. A wrong change can leave a phone that does not start.
 | `bb10/payload` | The payload: bare-metal code that runs after QNX stops and jumps to the kernel |
 | `bb10/boot-chooser`, `bb10/boot-chooser-app` | The BB10-side service that chooses BB10 or Android at boot, and its app |
 | `bb10/autostart-hook`, `bb10/preserved-memory`, `bb10/tz-watchdog-state`, `bb10/physmem-read` | BB10-side helpers of the handoff |
+| `bb10/afp-timer` | Passport developer tool: stops and restarts the AFP watchdog's timer (one PMIC register) for the stage 3 handoffs |
 | `bb10/common` | Shared header, symbol check, build image for the BB10 side |
 | `kernel/msm8960` | Kernel recipe: pinned base commit, `patches/` series, build and check scripts |
 | `android/` | LineageOS build environment, manifests, source patches, ramdisk tool; `android/hosttest` checks the flavour definition and the files that implement it, the firmware import and the Bluetooth address script |
@@ -152,6 +153,7 @@ With Docker:
 ```sh
 sh bb10/boot-chooser/host-test.sh
 bb10/physmem-read/hosttest/build-and-run.sh
+bb10/afp-timer/hosttest/build-and-run.sh
 bb10/preserved-memory/hosttest/build-and-run.sh
 bb10/tz-watchdog-state/hosttest/build-and-run.sh
 sh tools/bluetooth-hci/host-test.sh

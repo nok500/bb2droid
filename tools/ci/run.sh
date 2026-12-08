@@ -139,6 +139,7 @@ bb10-host)
     step "loader flow test, MSM8974" bb10/loader/hosttest/flow-msm8974.sh
     step "preserved-memory host test" bb10/preserved-memory/hosttest/build-and-run.sh
     step "physmem-read host test" bb10/physmem-read/hosttest/build-and-run.sh
+    step "afp-timer host test" bb10/afp-timer/hosttest/build-and-run.sh
     step "boot chooser app host test" sh bb10/boot-chooser-app/hosttest.sh
     if [ -f "${BB2DROID_STOCK_DIR:-local/stock}/bide-msm8x60" ]; then
         step "tz-watchdog-state host test" bb10/tz-watchdog-state/hosttest/build-and-run.sh

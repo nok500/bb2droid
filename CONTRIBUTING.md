@@ -83,6 +83,7 @@ These need more:
 | `sh bb10/boot-chooser/host-test.sh` | the boot chooser and its installer in a fake phone tree | Docker, network access |
 | `sh bb10/boot-chooser-app/hosttest.sh` | the app's screens, input and package format | a C compiler, Python with Pillow, the DejaVu fonts in `local/dejavu` |
 | `bb10/physmem-read/hosttest/build-and-run.sh` | the register reader | Docker (`bb2droid-bb10-build` image) |
+| `bb10/afp-timer/hosttest/build-and-run.sh` | the Passport's AFP timer tool against a fake PMIC, and its write check | Docker (`bb2droid-bb10-build` image) |
 | `bb10/preserved-memory/hosttest/build-and-run.sh` | the preserved-memory tool | Docker (`bb2droid-bb10-build` image) |
 | `bb10/tz-watchdog-state/hosttest/build-and-run.sh` | the TrustZone watchdog state reader | Docker; three stock files from your own phone in `local/stock/`, otherwise it is skipped with a notice |
 | `sh tools/bluetooth-hci/host-test.sh` | the Bluetooth controller tool against a fake controller | Docker (`bb2droid-kernel-build` image) |

@@ -143,15 +143,24 @@ repository: it describes one handset. Publish only the layout facts that hold fo
    blob (three pets a second apart, then none), after `pmic-wdpause off` returned `PAUSED`. The
    loader parked CPU1, CPU2 and CPU3 and entered the blob; QNX stopped. The phone reset by
    itself and BB10 came back about two minutes later, with both PMIC watchdogs on again. BB10's
-   reset history (`/dev/shmem/reset_info.txt`) shows two resets a second apart: the first
-   "trustzone initiated" by `err_fatal__krait_wd` (the AP watchdog's bark, handled by TrustZone),
-   the second requested by BB10's own `reset-cause` early in the next boot, "hard reset
-   following soft reset". The hard reset does not keep RAM: the trace object was not exported,
-   neither were BB10's own preserved objects, and the word page and even the loader's stage
-   words read as decayed RAM (`0xFF` with scattered bits clear). So on this phone a watchdog
-   reset does not bring the trace back, and whether the payload ran is not proven: the reset
-   came about 33 s after entry, which fits three pets and a 25 s bark better than none, but
-   TrustZone's handling and the log's clock make that a hint, not a measurement.
+   reset history (`/dev/shmem/reset_info.txt`) shows two resets a second apart. The first,
+   "trustzone initiated" by `err_fatal__krait_wd`, is the AP watchdog's bark, handled by
+   TrustZone: a warm reset (`PON_WARM_RESET_REASON1` = 0x2) that keeps RAM. In the boot after
+   it, BB10 saved its own preserved logs to `/var/log` (`slogger2_reset_persisted.tmp.*`
+   holds the log of the boot before the handoff, up to 18:51), so preserved memory, and with
+   it the trace, was still there. Then BB10's `reset-cause` asked for a second, hard reset
+   ("hard reset following soft reset"), which loses RAM: after it the trace and BB10's own
+   preserved objects were gone, and the word page read as decayed RAM.
+
+   Why (read from `/proc/boot/reset-cause` and `reset-cause-msm8960.so`, not run): at every
+   boot the library arms a flag in IMEM (`watchdog_flag` = `0xB2C6A98E` at `+0x14`,
+   subreason `0xE5A80900`), and only BB10's clean shutdown changes it. A boot that finds it
+   armed is taken for a kernel panic or watchdog reset: `reset-cause` saves its logs and
+   initiates a hard reset. A handoff never shuts BB10 down, so every reset after one ends
+   this way, whether the watchdog's or the payload's own. Changing the flag would mean
+   writing to IMEM, which this project does not do. The reset came about 29 s after entry
+   (the boot report's clock against the loader's start), which fits three pets and a 25 s
+   bark better than none, but is a hint, not a proof that the payload ran.
 10. **The memory banks given to Linux** (`LINUX_BANKS`): decided, not measured. The first
    kernels get the high bank, `0x80000000`–`0xDFFFFFFF` (see "Decisions").
 

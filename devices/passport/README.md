@@ -181,6 +181,15 @@ repository: it describes one handset. Publish only the layout facts that hold fo
    reset BB10's `reset-cause` asks for). The rehearsal before it was refused once,
    `REFUSED-TABLE-UNSTABLE` with a placement conflict (the process had mapped something at the
    identity slot by the time the section began), and passed when repeated.
+   A fourth run (6 pets 10 s apart, run id `0x12080005`, entry 19:23:34, bark due at about
+   19:24:59) went dark at about that time by the operator's account, but switched the phone off,
+   as the two-minute run had. BB10 classed the start by the power key that followed as a "TFT
+   watchdog" reset (cause `0x565`; PMIC reason `0x18800000`, the same as the two-minute run's
+   "power loss"). TFT is the stock program's name for the thermal watchdog it calls AFP, which
+   `pmic-wdpause off` had reported paused (`0x86B` = `0x00`). So: holds that end within about
+   55 s reset the phone; holds of 85 s and 145 s switch it off, and BB10 at least once blames the
+   thermal watchdog. Either clearing `0x86B` bit 7 does not stop that watchdog's bite, or
+   something else powers the phone off between about 55 s and 85 s after entry. Not yet known.
 10. **The memory banks given to Linux** (`LINUX_BANKS`): decided, not measured. The first
    kernels get the high bank, `0x80000000`–`0xDFFFFFFF` (see "Decisions").
 

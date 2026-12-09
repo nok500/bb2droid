@@ -49,6 +49,9 @@
 // simulated modem.
 
 #ifdef QMI_QUERY_HOST
+// glibc declares nanosleep, clock_gettime and CLOCK_MONOTONIC under -std=c11 only when the
+// file asks for POSIX; macOS declares them regardless.
+#define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
